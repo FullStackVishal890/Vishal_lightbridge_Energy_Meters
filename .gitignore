@@ -1,0 +1,25 @@
+# Secrets and local config
+.env
+config.json
+
+# Session and runtime files
+*.session
+session.session
+
+# SQLite databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+
+# Logs
+*.log
+logs/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/

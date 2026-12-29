@@ -1,0 +1,355 @@
+"""Background MySQL sync worker: SQLite -> MySQL with batching, confirmation, and conflict handling."""
+
+from datetime import datetime, timedelta
+import logging
+import math
+import threading
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+import mysql.connector
+
+from logger_setup import ErrorThrottler
+from sqlite_store import FLOAT_FIELDS, SQLiteStore, values_match
+
+logger = logging.getLogger(__name__)
+
+
+def validate_record(row: Dict[str, Any]) -> Optional[str]:
+    """Return None if row is valid for MySQL insertion, or a reason string if invalid."""
+    meter_id = row.get("meter_id")
+    meter_name = row.get("meter_name")
+    dt_val = row.get("dt")
+
+    if not isinstance(meter_id, str) or not meter_id.strip():
+        return "Invalid or empty meter_id"
+    if not isinstance(meter_name, str) or not meter_name.strip():
+        return "Invalid or empty meter_name"
+    if not isinstance(dt_val, str):
+        return "Invalid dt type"
+    try:
+        datetime.strptime(dt_val, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return f"Invalid dt format: {dt_val!r}"
+
+    for field in FLOAT_FIELDS:
+        val = row.get(field)
+        if val is None or isinstance(val, bool):
+            return f"Missing or invalid {field}: {val!r}"
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return f"Non-numeric {field}: {val!r}"
+        if not math.isfinite(fval):
+            return f"Non-finite {field}: {val!r}"
+
+    return None
+
+
+class SyncWorker:
+    """Runs in a single background thread to sync pending SQLite rows to MySQL."""
+
+    def __init__(
+        self,
+        sqlite_store: SQLiteStore,
+        mysql_cfg: Dict[str, Any],
+        sync_interval_seconds: float,
+        batch_size: int,
+        timezone_name: str,
+        throttler: ErrorThrottler,
+        stop_event: threading.Event,
+    ):
+        self.sqlite_store = sqlite_store
+        self.mysql_cfg = mysql_cfg
+        self.sync_interval_seconds = float(sync_interval_seconds)
+        self.batch_size = int(batch_size)
+        self.tz = ZoneInfo(timezone_name)
+        self.throttler = throttler
+        self.stop_event = stop_event
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name="mysql-sync-worker",
+            daemon=True,
+        )
+        self._thread.start()
+        next_dt = (datetime.now(self.tz) + timedelta(seconds=self.sync_interval_seconds)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        logger.info(
+            "MySQL sync worker started (interval=%ss, batch_size=%s, table=%s, next_sync=%s)",
+            int(self.sync_interval_seconds),
+            self.batch_size,
+            self.mysql_cfg["table"],
+            next_dt,
+        )
+
+    def join(self, timeout: float = 10.0) -> None:
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def _connect_mysql(self) -> mysql.connector.MySQLConnection:
+        return mysql.connector.connect(
+            host=self.mysql_cfg["host"],
+            port=self.mysql_cfg["port"],
+            user=self.mysql_cfg["user"],
+            password=self.mysql_cfg["password"],
+            database=self.mysql_cfg["database"],
+            connection_timeout=self.mysql_cfg.get("connect_timeout_seconds", 10),
+            autocommit=False,
+        )
+
+    def _run_loop(self) -> None:
+        while not self.stop_event.is_set():
+            # Wait for sync interval or stop signal
+            if self.stop_event.wait(timeout=self.sync_interval_seconds):
+                break
+            try:
+                self.sync_once()
+            except Exception as exc:
+                self.throttler.log_error(logger, "sync_unexpected", f"Unexpected sync worker error: {exc}")
+            next_dt = (datetime.now(self.tz) + timedelta(seconds=self.sync_interval_seconds)).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
+            logger.info("Next MySQL sync scheduled at %s", next_dt)
+
+    def sync_once(self) -> Dict[str, int]:
+        """Sync all pending batches from SQLite to MySQL. Returns summary counts."""
+        stats = {
+            "inserted": 0,
+            "already_synced": 0,
+            "conflicts": 0,
+            "invalid": 0,
+            "cleared": 0,
+            "connection_errors": 0,
+        }
+
+        while not self.stop_event.is_set():
+            batch = self.sqlite_store.get_pending_batch(limit=self.batch_size)
+            if not batch:
+                break
+
+            valid_rows: List[Dict[str, Any]] = []
+            for row in batch:
+                reason = validate_record(row)
+                if reason:
+                    logger.warning(
+                        "Moving invalid record id=%s (meter=%s, dt=%s) to failed_records: %s",
+                        row.get("id"),
+                        row.get("meter_id"),
+                        row.get("dt"),
+                        reason,
+                    )
+                    self.sqlite_store.move_to_failed(row, reason)
+                    stats["invalid"] += 1
+                else:
+                    valid_rows.append(row)
+
+            if not valid_rows:
+                continue
+
+            conn = None
+            try:
+                conn = self._connect_mysql()
+                self.throttler.clear(logger, "mysql_connect", "MySQL connection restored")
+                batch_stats = self._sync_batch(conn, valid_rows)
+                for k, v in batch_stats.items():
+                    stats[k] += v
+            except mysql.connector.Error as exc:
+                stats["connection_errors"] += 1
+                self.throttler.log_error(
+                    logger,
+                    "mysql_connect",
+                    f"MySQL sync connection/query error (will retry next cycle; pending rows preserved): {exc}",
+                )
+                break
+            finally:
+                if conn is not None and conn.is_connected():
+                    conn.close()
+
+        if any(stats[k] > 0 for k in ("inserted", "already_synced", "conflicts", "invalid", "cleared")):
+            logger.info(
+                "Sync cycle complete: inserted=%d, already_synced=%d, cleared_from_sqlite=%d, conflicts=%d, invalid=%d, pending_remaining=%d",
+                stats["inserted"],
+                stats["already_synced"],
+                stats["cleared"],
+                stats["conflicts"],
+                stats["invalid"],
+                self.sqlite_store.count_pending(),
+            )
+        else:
+            logger.info("Sync cycle complete: no pending records to sync")
+        return stats
+
+    def _fetch_existing_map(
+        self, cursor, table: str, rows: List[Dict[str, Any]]
+    ) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        if not rows:
+            return {}
+        pair_placeholders = ", ".join(["(%s, %s)"] * len(rows))
+        params: List[Any] = []
+        for r in rows:
+            params.extend([r["meter_id"], r["dt"]])
+        sql = (
+            f"SELECT meter_id, dt, meter_name, total_watts, power_factor, "
+            f"VLL_average, VLN_average, avg_ampere, kwh "
+            f"FROM {table} WHERE (meter_id, dt) IN ({pair_placeholders})"
+        )
+        cursor.execute(sql, params)
+        existing: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for rec in cursor.fetchall():
+            dt_str = rec[1].strftime("%Y-%m-%d %H:%M:%S") if hasattr(rec[1], "strftime") else str(rec[1])
+            existing[(rec[0], dt_str)] = {
+                "meter_id": rec[0],
+                "dt": dt_str,
+                "meter_name": rec[2],
+                "total_watts": rec[3],
+                "power_factor": rec[4],
+                "VLL_average": rec[5],
+                "VLN_average": rec[6],
+                "avg_ampere": rec[7],
+                "kwh": rec[8],
+            }
+        return existing
+
+    def _sync_batch(self, conn: mysql.connector.MySQLConnection, rows: List[Dict[str, Any]]) -> Dict[str, int]:
+        table = self.mysql_cfg["table"]
+        batch_stats = {"inserted": 0, "already_synced": 0, "conflicts": 0, "cleared": 0}
+        cursor = conn.cursor()
+        try:
+            existing_map = self._fetch_existing_map(cursor, table, rows)
+            confirmed_ids: List[int] = []
+            to_insert: List[Dict[str, Any]] = []
+
+            for row in rows:
+                key = (row["meter_id"], row["dt"])
+                if key in existing_map:
+                    remote = existing_map[key]
+                    if values_match(row, remote):
+                        confirmed_ids.append(row["id"])
+                        batch_stats["already_synced"] += 1
+                    else:
+                        logger.error(
+                            "Conflict for meter_id=%s dt=%s: MySQL values differ from SQLite; "
+                            "keeping MySQL row untouched and moving local row id=%s to failed_records",
+                            row["meter_id"],
+                            row["dt"],
+                            row["id"],
+                        )
+                        self.sqlite_store.move_to_failed(
+                            row,
+                            "Conflict with existing MySQL record (values differ)",
+                            existing_mysql_values=remote,
+                        )
+                        batch_stats["conflicts"] += 1
+                else:
+                    to_insert.append(row)
+
+            if to_insert:
+                insert_sql = (
+                    f"INSERT INTO {table} "
+                    "(meter_id, meter_name, total_watts, power_factor, VLL_average, VLN_average, avg_ampere, kwh, dt) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                )
+                values_list = [
+                    (
+                        r["meter_id"],
+                        r["meter_name"],
+                        float(r["total_watts"]),
+                        float(r["power_factor"]),
+                        float(r["VLL_average"]),
+                        float(r["VLN_average"]),
+                        float(r["avg_ampere"]),
+                        float(r["kwh"]),
+                        r["dt"],
+                    )
+                    for r in to_insert
+                ]
+                try:
+                    cursor.executemany(insert_sql, values_list)
+                    conn.commit()
+                    # Confirm inserted rows are actually present in MySQL before deleting from SQLite
+                    confirmed_map = self._fetch_existing_map(cursor, table, to_insert)
+                    for r in to_insert:
+                        if (r["meter_id"], r["dt"]) in confirmed_map:
+                            confirmed_ids.append(r["id"])
+                            batch_stats["inserted"] += 1
+                except mysql.connector.IntegrityError:
+                    conn.rollback()
+                    # Fall back to row-by-row so one bad/conflicting row never blocks the rest
+                    for r in to_insert:
+                        try:
+                            cursor.execute(
+                                insert_sql,
+                                (
+                                    r["meter_id"],
+                                    r["meter_name"],
+                                    float(r["total_watts"]),
+                                    float(r["power_factor"]),
+                                    float(r["VLL_average"]),
+                                    float(r["VLN_average"]),
+                                    float(r["avg_ampere"]),
+                                    float(r["kwh"]),
+                                    r["dt"],
+                                ),
+                            )
+                            conn.commit()
+                            confirmed_map = self._fetch_existing_map(cursor, table, [r])
+                            if (r["meter_id"], r["dt"]) in confirmed_map:
+                                confirmed_ids.append(r["id"])
+                                batch_stats["inserted"] += 1
+                        except mysql.connector.IntegrityError as row_exc:
+                            conn.rollback()
+                            existing = self._fetch_existing_map(cursor, table, [r]).get((r["meter_id"], r["dt"]))
+                            if existing and values_match(r, existing):
+                                confirmed_ids.append(r["id"])
+                                batch_stats["already_synced"] += 1
+                            elif existing:
+                                self.sqlite_store.move_to_failed(
+                                    r,
+                                    "Conflict with existing MySQL record (values differ)",
+                                    existing_mysql_values=existing,
+                                )
+                                batch_stats["conflicts"] += 1
+                            else:
+                                self.sqlite_store.move_to_failed(r, f"MySQL IntegrityError: {row_exc}")
+                        except mysql.connector.DataError as row_exc:
+                            conn.rollback()
+                            self.sqlite_store.move_to_failed(r, f"MySQL DataError: {row_exc}")
+                except mysql.connector.DataError:
+                    conn.rollback()
+                    # Row-by-row isolation for data errors (e.g., out-of-range/bad column value)
+                    for r in to_insert:
+                        try:
+                            cursor.execute(
+                                insert_sql,
+                                (
+                                    r["meter_id"],
+                                    r["meter_name"],
+                                    float(r["total_watts"]),
+                                    float(r["power_factor"]),
+                                    float(r["VLL_average"]),
+                                    float(r["VLN_average"]),
+                                    float(r["avg_ampere"]),
+                                    float(r["kwh"]),
+                                    r["dt"],
+                                ),
+                            )
+                            conn.commit()
+                            confirmed_map = self._fetch_existing_map(cursor, table, [r])
+                            if (r["meter_id"], r["dt"]) in confirmed_map:
+                                confirmed_ids.append(r["id"])
+                                batch_stats["inserted"] += 1
+                        except (mysql.connector.DataError, mysql.connector.IntegrityError) as row_exc:
+                            conn.rollback()
+                            self.sqlite_store.move_to_failed(r, f"MySQL row error: {row_exc}")
+
+            if confirmed_ids:
+                deleted = self.sqlite_store.delete_synced_ids(confirmed_ids)
+                batch_stats["cleared"] += deleted
+
+            return batch_stats
+        finally:
+            cursor.close()

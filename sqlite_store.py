@@ -1,0 +1,287 @@
+"""Thread-safe SQLite buffer and failed-records store."""
+
+from datetime import datetime
+import json
+import math
+import os
+import sqlite3
+import threading
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+
+FLOAT_FIELDS = (
+    "total_watts",
+    "power_factor",
+    "VLL_average",
+    "VLN_average",
+    "avg_ampere",
+    "kwh",
+)
+
+
+def values_match(local_row: Dict[str, Any], remote_row: Dict[str, Any]) -> bool:
+    """Compare a local reading dict against a MySQL/existing row dict.
+
+    Uses tolerance for 32-bit MySQL FLOAT vs 64-bit Python/SQLite REAL precision.
+    """
+    if str(local_row.get("meter_name", "")).strip() != str(remote_row.get("meter_name", "")).strip():
+        return False
+    for field in FLOAT_FIELDS:
+        try:
+            a = float(local_row[field])
+            b = float(remote_row[field])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not (math.isfinite(a) and math.isfinite(b)):
+            return False
+        if not math.isclose(a, b, rel_tol=1e-5, abs_tol=1e-4):
+            return False
+    return True
+
+
+class SQLiteStore:
+    """Manages local SQLite storage with WAL mode for concurrent collection and sync."""
+
+    def __init__(self, db_path: str, timezone_name: str = "Asia/Kolkata"):
+        self.db_path = db_path
+        self.tz = ZoneInfo(timezone_name)
+        self._lock = threading.Lock()
+        parent = os.path.dirname(db_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS meter_readings (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            meter_id TEXT NOT NULL,
+                            meter_name TEXT NOT NULL,
+                            total_watts REAL NOT NULL,
+                            power_factor REAL NOT NULL,
+                            VLL_average REAL NOT NULL,
+                            VLN_average REAL NOT NULL,
+                            avg_ampere REAL NOT NULL,
+                            kwh REAL NOT NULL,
+                            dt TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            UNIQUE(meter_id, dt)
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS failed_records (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            original_id INTEGER,
+                            meter_id TEXT,
+                            meter_name TEXT,
+                            total_watts REAL,
+                            power_factor REAL,
+                            VLL_average REAL,
+                            VLN_average REAL,
+                            avg_ampere REAL,
+                            kwh REAL,
+                            dt TEXT,
+                            reason TEXT NOT NULL,
+                            existing_mysql_values TEXT,
+                            failed_at TEXT NOT NULL
+                        )
+                        """
+                    )
+            finally:
+                conn.close()
+
+    def now_str(self) -> str:
+        """Return current timestamp formatted consistently in the configured timezone."""
+        return datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
+
+    def save_readings(self, readings: List[Dict[str, Any]]) -> Tuple[int, int, int]:
+        """Persist readings to SQLite in a single transaction.
+
+        Returns (inserted_count, identical_duplicate_count, conflict_count).
+        Raises sqlite3.Error if the write fails.
+        """
+        if not readings:
+            return (0, 0, 0)
+
+        created_at = self.now_str()
+        inserted = 0
+        identical_dups = 0
+        conflicts = 0
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    for row in readings:
+                        try:
+                            conn.execute(
+                                """
+                                INSERT INTO meter_readings (
+                                    meter_id, meter_name, total_watts, power_factor,
+                                    VLL_average, VLN_average, avg_ampere, kwh, dt, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    row["meter_id"],
+                                    row["meter_name"],
+                                    row["total_watts"],
+                                    row["power_factor"],
+                                    row["VLL_average"],
+                                    row["VLN_average"],
+                                    row["avg_ampere"],
+                                    row["kwh"],
+                                    row["dt"],
+                                    created_at,
+                                ),
+                            )
+                            inserted += 1
+                        except sqlite3.IntegrityError:
+                            existing = conn.execute(
+                                """
+                                SELECT meter_id, meter_name, total_watts, power_factor,
+                                       VLL_average, VLN_average, avg_ampere, kwh, dt
+                                FROM meter_readings
+                                WHERE meter_id = ? AND dt = ?
+                                """,
+                                (row["meter_id"], row["dt"]),
+                            ).fetchone()
+                            if existing and values_match(row, dict(existing)):
+                                identical_dups += 1
+                            else:
+                                conn.execute(
+                                    """
+                                    INSERT INTO failed_records (
+                                        original_id, meter_id, meter_name, total_watts, power_factor,
+                                        VLL_average, VLN_average, avg_ampere, kwh, dt,
+                                        reason, existing_mysql_values, failed_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        None,
+                                        row.get("meter_id"),
+                                        row.get("meter_name"),
+                                        row.get("total_watts"),
+                                        row.get("power_factor"),
+                                        row.get("VLL_average"),
+                                        row.get("VLN_average"),
+                                        row.get("avg_ampere"),
+                                        row.get("kwh"),
+                                        row.get("dt"),
+                                        "Local SQLite duplicate key with differing values",
+                                        json.dumps(dict(existing)) if existing else None,
+                                        created_at,
+                                    ),
+                                )
+                                conflicts += 1
+                return (inserted, identical_dups, conflicts)
+            finally:
+                conn.close()
+
+    def get_pending_batch(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Fetch oldest pending rows up to limit."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, meter_id, meter_name, total_watts, power_factor,
+                           VLL_average, VLN_average, avg_ampere, kwh, dt, created_at
+                    FROM meter_readings
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def delete_synced_ids(self, ids: List[int]) -> int:
+        """Delete rows from meter_readings ONLY after MySQL commit & confirmation."""
+        if not ids:
+            return 0
+        placeholders = ",".join(["?"] * len(ids))
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        f"DELETE FROM meter_readings WHERE id IN ({placeholders})",
+                        ids,
+                    )
+                    return cur.rowcount
+            finally:
+                conn.close()
+
+    def move_to_failed(
+        self,
+        row: Dict[str, Any],
+        reason: str,
+        existing_mysql_values: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Move an invalid or conflicting row to failed_records and remove from pending."""
+        failed_at = self.now_str()
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO failed_records (
+                            original_id, meter_id, meter_name, total_watts, power_factor,
+                            VLL_average, VLN_average, avg_ampere, kwh, dt,
+                            reason, existing_mysql_values, failed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            row.get("id"),
+                            row.get("meter_id"),
+                            row.get("meter_name"),
+                            row.get("total_watts"),
+                            row.get("power_factor"),
+                            row.get("VLL_average"),
+                            row.get("VLN_average"),
+                            row.get("avg_ampere"),
+                            row.get("kwh"),
+                            row.get("dt"),
+                            reason,
+                            json.dumps(existing_mysql_values, default=str) if existing_mysql_values else None,
+                            failed_at,
+                        ),
+                    )
+                    if row.get("id") is not None:
+                        conn.execute("DELETE FROM meter_readings WHERE id = ?", (row["id"],))
+            finally:
+                conn.close()
+
+    def count_pending(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                return int(conn.execute("SELECT COUNT(*) FROM meter_readings").fetchone()[0])
+            finally:
+                conn.close()
+
+    def count_failed(self) -> int:
+        with self._lock:
+            conn = self._connect()
+            try:
+                return int(conn.execute("SELECT COUNT(*) FROM failed_records").fetchone()[0])
+            finally:
+                conn.close()
