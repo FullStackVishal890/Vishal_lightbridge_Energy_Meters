@@ -79,10 +79,11 @@ class SyncWorker:
             "%Y-%m-%d %H:%M:%S"
         )
         logger.info(
-            "MySQL sync worker started (interval=%ss, batch_size=%s, table=%s, next_sync=%s)",
+            "MySQL sync worker started (interval=%ss, batch_size=%s, table=%s, alerts_table=%s, next_sync=%s)",
             int(self.sync_interval_seconds),
             self.batch_size,
             self.mysql_cfg["table"],
+            self.mysql_cfg.get("alerts_table", "lightbridge_alerts"),
             next_dt,
             extra={"file_only": True},
         )
@@ -101,6 +102,33 @@ class SyncWorker:
             connection_timeout=self.mysql_cfg.get("connect_timeout_seconds", 10),
             autocommit=False,
         )
+
+    def record_alert(self, alert_type: int, message: str, dt_str: Optional[str] = None) -> bool:
+        """Insert an alert row into the configured MySQL alerts table without crashing on failure."""
+        alerts_table = self.mysql_cfg.get("alerts_table")
+        if not alerts_table:
+            return False
+        conn = None
+        cursor = None
+        try:
+            conn = self._connect_mysql()
+            cursor = conn.cursor()
+            ts = dt_str or datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
+            sql = f"INSERT INTO {alerts_table} (dt, type, message, ack) VALUES (%s, %s, %s, %s)"
+            cursor.execute(sql, (ts, int(alert_type), str(message)[:300], 0))
+            conn.commit()
+            return True
+        except Exception as exc:
+            logger.warning("Failed to record alert to %s: %s", alerts_table, exc, extra={"file_only": True})
+            return False
+        finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+            if conn is not None and conn.is_connected():
+                conn.close()
 
     def _run_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -145,6 +173,7 @@ class SyncWorker:
                     )
                     self.sqlite_store.move_to_failed(row, reason)
                     stats["invalid"] += 1
+                    self.record_alert(2, f"Invalid meter reading skipped ({row.get('meter_id')}): {reason}")
                 else:
                     valid_rows.append(row)
 
@@ -189,7 +218,13 @@ class SyncWorker:
                 next_dt,
                 extra={"terminal": True},
             )
-        if any(stats[k] > 0 for k in ("inserted", "already_synced", "conflicts", "invalid", "cleared")):
+        if stats["connection_errors"] > 0:
+            logger.info(
+                "Sync cycle incomplete due to MySQL connection error (pending_remaining=%d)",
+                self.sqlite_store.count_pending(),
+                extra={"file_only": True},
+            )
+        elif any(stats[k] > 0 for k in ("inserted", "already_synced", "conflicts", "invalid", "cleared")):
             logger.info(
                 "Sync cycle complete: inserted=%d, already_synced=%d, cleared_from_sqlite=%d, conflicts=%d, invalid=%d, pending_remaining=%d",
                 stats["inserted"],
@@ -265,6 +300,10 @@ class SyncWorker:
                             existing_mysql_values=remote,
                         )
                         batch_stats["conflicts"] += 1
+                        self.record_alert(
+                            2,
+                            f"Conflict on meter {row['meter_id']} at {row['dt']}: MySQL values differ from SQLite",
+                        )
                 else:
                     to_insert.append(row)
 

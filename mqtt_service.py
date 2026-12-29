@@ -1,6 +1,7 @@
 """MQTT client wrapper with TLS support, non-blocking connect, and clean shutdown."""
 
 import logging
+import os
 import ssl
 import time
 from typing import Any, Dict, Optional
@@ -23,10 +24,11 @@ _consecutive_failures = 0
 
 
 def _create_client() -> mqtt.Client:
+    client_id = f"lightbridge_em_{os.getpid()}_{int(time.time())}"
     if hasattr(mqtt, "CallbackAPIVersion"):
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, client_id=client_id)
     else:
-        client = mqtt.Client()
+        client = mqtt.Client(client_id=client_id)
     if hasattr(client, "reconnect_delay_set"):
         client.reconnect_delay_set(min_delay=1, max_delay=int(_MAX_RETRY_SECONDS))
     return client

@@ -1,6 +1,7 @@
 {
   "mysql": {
     "table": "lightbridge_electric_meters",
+    "alerts_table": "lightbridge_alerts",
     "connect_timeout_seconds": 10
   },
   "sqlite": {

@@ -25,7 +25,8 @@ from sync_worker import SyncWorker
 @pytest.fixture(scope="module")
 def app_cfg():
     cfg = load_and_validate_config()
-    assert cfg["mysql"]["table"] == "lightbridge_test_electric_meters"
+    assert cfg["mysql"]["table"] == "test_Lightbridge_electric_meters"
+    assert cfg["mysql"]["alerts_table"] == "test_Lightbridge_electric_meters_alerts"
     return cfg
 
 
@@ -601,3 +602,71 @@ def test_unavailable_timezone_database_reports_tzdata_hint(tmp_path, monkeypatch
 
     with pytest.raises(ConfigError, match="py -m pip install tzdata"):
         load_and_validate_config(env_path, cfg_path)
+
+
+def test_record_alert_to_mysql_and_offline_graceful(tmp_path, app_cfg):
+    db_path = str(tmp_path / "alerts.db")
+    store = SQLiteStore(db_path)
+    stop_event = threading.Event()
+    throttler = ErrorThrottler(cooldown_seconds=60)
+    unique_msg = "Test alert from test_pipeline.py"
+
+    worker = SyncWorker(
+        sqlite_store=store,
+        mysql_cfg=app_cfg["mysql"],
+        sync_interval_seconds=1800,
+        batch_size=100,
+        timezone_name="Asia/Kolkata",
+        throttler=throttler,
+        stop_event=stop_event,
+    )
+
+    conn = mysql.connector.connect(
+        host=app_cfg["mysql"]["host"],
+        port=app_cfg["mysql"]["port"],
+        user=app_cfg["mysql"]["user"],
+        password=app_cfg["mysql"]["password"],
+        database=app_cfg["mysql"]["database"],
+        connection_timeout=10,
+    )
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            f"DELETE FROM {app_cfg['mysql']['alerts_table']} WHERE message = %s",
+            (unique_msg,),
+        )
+        conn.commit()
+
+        assert worker.record_alert(3, unique_msg, dt_str="2026-12-29 12:00:00") is True
+        cur.execute(
+            f"SELECT dt, type, message, ack FROM {app_cfg['mysql']['alerts_table']} WHERE message = %s",
+            (unique_msg,),
+        )
+        row = cur.fetchone()
+        assert row is not None
+        assert row[1] == 3
+        assert row[2] == unique_msg
+        assert row[3] == 0
+
+        # Cleanup test alert row
+        cur.execute(
+            f"DELETE FROM {app_cfg['mysql']['alerts_table']} WHERE message = %s",
+            (unique_msg,),
+        )
+        conn.commit()
+        cur.close()
+    finally:
+        conn.close()
+
+    # Offline MySQL must not raise
+    bad_cfg = dict(app_cfg["mysql"], host="127.0.0.1", port=3399, connect_timeout_seconds=1)
+    offline_worker = SyncWorker(
+        sqlite_store=store,
+        mysql_cfg=bad_cfg,
+        sync_interval_seconds=1800,
+        batch_size=100,
+        timezone_name="Asia/Kolkata",
+        throttler=throttler,
+        stop_event=stop_event,
+    )
+    assert offline_worker.record_alert(1, "Offline test alert") is False

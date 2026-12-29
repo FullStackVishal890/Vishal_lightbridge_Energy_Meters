@@ -136,6 +136,9 @@ def load_and_validate_config(
     table_name = mysql_cfg.get("table", "")
     if not isinstance(table_name, str) or not _TABLE_NAME_RE.match(table_name):
         errors.append("config.json: mysql.table must be a non-empty alphanumeric/underscore identifier")
+    alerts_table = mysql_cfg.get("alerts_table", "lightbridge_alerts")
+    if not isinstance(alerts_table, str) or not _TABLE_NAME_RE.match(alerts_table):
+        errors.append("config.json: mysql.alerts_table must be a non-empty alphanumeric/underscore identifier")
     connect_timeout = mysql_cfg.get("connect_timeout_seconds", 10)
     if not isinstance(connect_timeout, (int, float)) or connect_timeout <= 0:
         errors.append("config.json: mysql.connect_timeout_seconds must be > 0")
@@ -227,6 +230,7 @@ def load_and_validate_config(
             "password": str(env_vals["MYSQL_PASSWORD"]).strip(),
             "database": str(env_vals["MYSQL_DATABASE"]).strip(),
             "table": table_name.strip(),
+            "alerts_table": alerts_table.strip(),
             "connect_timeout_seconds": int(connect_timeout),
         },
         "mqtt": {

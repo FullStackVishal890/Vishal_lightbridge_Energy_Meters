@@ -174,11 +174,16 @@ def run() -> int:
                             f"Collection failed: SQLite write error ({type(exc).__name__})",
                         )
                 elif collection_due and not db_readings:
-                    throttler.log_error(
+                    if throttler.log_error(
                         logger,
                         "collection_cycle",
                         f"Collection failed: no readings collected ({failed_ctrls} controller(s) unavailable)",
-                    )
+                    ):
+                        threading.Thread(
+                            target=sync_worker.record_alert,
+                            args=(1, f"PLC collection failed: {failed_ctrls} controller(s) unavailable"),
+                            daemon=True,
+                        ).start()
 
             _handle_reset_meter_values(cfg, gvl.parameter_list[0]["controllers"])
             stop_event.wait(timeout=loop_sleep)

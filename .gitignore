@@ -1,6 +1,7 @@
 # Secrets and local config
 .env
 config.json
+info/
 
 # Session and runtime files
 *.session
