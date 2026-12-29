@@ -14,15 +14,22 @@ from logger_setup import ErrorThrottler
 logger = logging.getLogger(__name__)
 
 _ASK_TOPIC = "lightbridgeElectricMeters-ask"
+_MAX_RETRY_SECONDS = 300.0
 _connected = False
 _loop_started = False
+_tls_configured = False
 _last_attempt = 0.0
+_consecutive_failures = 0
 
 
 def _create_client() -> mqtt.Client:
     if hasattr(mqtt, "CallbackAPIVersion"):
-        return mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
-    return mqtt.Client()
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
+    else:
+        client = mqtt.Client()
+    if hasattr(client, "reconnect_delay_set"):
+        client.reconnect_delay_set(min_delay=1, max_delay=int(_MAX_RETRY_SECONDS))
+    return client
 
 
 def handle_message(topic: str, payload: str) -> None:
@@ -33,13 +40,15 @@ def handle_message(topic: str, payload: str) -> None:
 
 
 def on_connect(client, userdata, flags, rc) -> None:
-    global _connected
+    global _connected, _consecutive_failures
     if rc == 0:
         _connected = True
+        _consecutive_failures = 0
         logger.info("Connected to MQTT broker (rc=0); subscribing to %s", _ASK_TOPIC, extra={"file_only": True})
         client.subscribe(_ASK_TOPIC, 0)
     else:
         _connected = False
+        _consecutive_failures += 1
         logger.error("MQTT connection refused with rc=%s", rc)
 
 
@@ -82,7 +91,7 @@ def connect(
     throttler: Optional[ErrorThrottler] = None,
 ) -> bool:
     """Attempt a non-blocking MQTT connection. Returns True if connect() succeeded."""
-    global _loop_started, _last_attempt
+    global _loop_started, _last_attempt, _tls_configured, _consecutive_failures
     cfg = mqtt_cfg or gvl.mqtt_broker_details
     if not cfg:
         logger.error("MQTT configuration is not loaded")
@@ -93,8 +102,9 @@ def connect(
         # Credentials and TLS MUST be configured before connect()
         if cfg.get("user"):
             mqttc.username_pw_set(cfg["user"], cfg.get("pass", ""))
-        if cfg.get("use_tls"):
+        if cfg.get("use_tls") and not _tls_configured:
             mqttc.tls_set(tls_version=ssl.PROTOCOL_TLSv1_2)
+            _tls_configured = True
 
         logger.info(
             "Connecting to MQTT broker %s:%s (tls=%s)",
@@ -107,10 +117,12 @@ def connect(
         if not _loop_started:
             mqttc.loop_start()
             _loop_started = True
+        _consecutive_failures = 0
         if throttler:
             throttler.clear(logger, "mqtt_connect", "MQTT broker connection restored")
         return True
     except Exception as exc:
+        _consecutive_failures += 1
         logger.exception(
             "Unable to connect to MQTT broker %s:%s: %s",
             cfg.get("server_url"),
@@ -126,15 +138,24 @@ def connect(
         return False
 
 
+def _current_retry_delay(base_retry_seconds: float) -> float:
+    """Return exponential backoff delay capped at _MAX_RETRY_SECONDS."""
+    if _consecutive_failures <= 1:
+        return float(base_retry_seconds)
+    exponent = min(_consecutive_failures - 1, 5)
+    return min(float(base_retry_seconds) * (2 ** exponent), max(float(base_retry_seconds), _MAX_RETRY_SECONDS))
+
+
 def ensure_connected(
     mqtt_cfg: Dict[str, Any],
     retry_seconds: float,
     throttler: Optional[ErrorThrottler] = None,
 ) -> bool:
-    """Retry MQTT connection if disconnected and retry interval has elapsed."""
+    """Retry MQTT connection if disconnected and backoff interval has elapsed."""
     if _connected:
         return True
-    if (time.monotonic() - _last_attempt) >= retry_seconds:
+    delay = _current_retry_delay(retry_seconds)
+    if (time.monotonic() - _last_attempt) >= delay:
         return connect(mqtt_cfg, throttler=throttler)
     return False
 
