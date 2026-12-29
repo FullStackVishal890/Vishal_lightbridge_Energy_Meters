@@ -41,8 +41,10 @@ def run() -> int:
     throttler = ErrorThrottler(cooldown_seconds=cfg["logging"]["error_cooldown_seconds"])
 
     logger.info(
-        "Starting lightbridge_Energy_Meters (collection=%ss, sync=%ss)",
+        "Starting lightbridge_Energy_Meters (PLC->SQLite=%sm/%ss, SQLite->MySQL=%sm/%ss)",
+        int(cfg["intervals"]["collection_interval_seconds"] // 60),
         int(cfg["intervals"]["collection_interval_seconds"]),
+        int(cfg["intervals"]["sync_interval_seconds"] // 60),
         int(cfg["intervals"]["sync_interval_seconds"]),
         extra={"terminal": True},
     )
@@ -151,9 +153,11 @@ def run() -> int:
                         ).strftime("%Y-%m-%d %H:%M:%S")
                         throttler.clear(logger, "collection_cycle", "Collection recovered")
                         throttler.clear(logger, "sqlite_write", "SQLite write recovered")
+                        pending_count = sqlite_store.count_pending()
                         logger.info(
-                            "Collection: %d records saved (next=%s)",
+                            "PLC -> SQLite: %d records saved (pending=%d, next=%s)",
                             len(db_readings),
+                            pending_count,
                             next_dt,
                             extra={"terminal": True},
                         )
@@ -162,7 +166,7 @@ def run() -> int:
                             inserted,
                             dups,
                             conflicts,
-                            sqlite_store.count_pending(),
+                            pending_count,
                             extra={"file_only": True},
                         )
                     except Exception as exc:

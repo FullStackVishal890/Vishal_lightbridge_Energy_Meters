@@ -79,6 +79,14 @@ class SyncWorker:
             "%Y-%m-%d %H:%M:%S"
         )
         logger.info(
+            "SQLite -> MySQL sync scheduled every %sm (%ss) | table=%s | next_sync=%s",
+            int(self.sync_interval_seconds // 60),
+            int(self.sync_interval_seconds),
+            self.mysql_cfg["table"],
+            next_dt,
+            extra={"terminal": True},
+        )
+        logger.info(
             "MySQL sync worker started (interval=%ss, batch_size=%s, table=%s, alerts_table=%s, next_sync=%s)",
             int(self.sync_interval_seconds),
             self.batch_size,
@@ -212,9 +220,12 @@ class SyncWorker:
         )
         if stats["connection_errors"] == 0:
             synced = stats["inserted"] + stats["already_synced"]
+            pending_remaining = self.sqlite_store.count_pending()
             logger.info(
-                "MySQL sync: %d rows synced (next=%s)",
+                "SQLite -> MySQL: %d rows synced to %s (pending=%d, next=%s)",
                 synced,
+                self.mysql_cfg["table"],
+                pending_remaining,
                 next_dt,
                 extra={"terminal": True},
             )
