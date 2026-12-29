@@ -27,7 +27,7 @@ def _create_client() -> mqtt.Client:
 
 def handle_message(topic: str, payload: str) -> None:
     if topic == _ASK_TOPIC:
-        logger.info("Received MQTT data request on %s", topic)
+        logger.info("Received MQTT data request on %s", topic, extra={"file_only": True})
         if payload == "send-data":
             gvl.sendMqttData = True
 
@@ -36,7 +36,7 @@ def on_connect(client, userdata, flags, rc) -> None:
     global _connected
     if rc == 0:
         _connected = True
-        logger.info("Connected to MQTT broker (rc=0); subscribing to %s", _ASK_TOPIC)
+        logger.info("Connected to MQTT broker (rc=0); subscribing to %s", _ASK_TOPIC, extra={"file_only": True})
         client.subscribe(_ASK_TOPIC, 0)
     else:
         _connected = False
@@ -49,7 +49,7 @@ def on_disconnect(client, userdata, rc) -> None:
     if rc != 0:
         logger.warning("Unexpected MQTT disconnection (rc=%s); will retry", rc)
     else:
-        logger.info("MQTT client disconnected cleanly")
+        logger.info("MQTT client disconnected cleanly", extra={"file_only": True})
 
 
 def on_message(client, obj, msg) -> None:
@@ -66,7 +66,7 @@ def on_publish(client, obj, mid) -> None:
 
 
 def on_subscribe(client, obj, mid, granted_qos) -> None:
-    logger.info("MQTT subscribed (mid=%s, qos=%s)", mid, granted_qos)
+    logger.info("MQTT subscribed (mid=%s, qos=%s)", mid, granted_qos, extra={"file_only": True})
 
 
 mqttc = _create_client()
@@ -101,6 +101,7 @@ def connect(
             cfg["server_url"],
             cfg["port"],
             bool(cfg.get("use_tls")),
+            extra={"file_only": True},
         )
         mqttc.connect(cfg["server_url"], int(cfg["port"]), keepalive=60)
         if not _loop_started:
@@ -110,7 +111,14 @@ def connect(
             throttler.clear(logger, "mqtt_connect", "MQTT broker connection restored")
         return True
     except Exception as exc:
-        msg = f"Unable to connect to MQTT broker {cfg.get('server_url')}:{cfg.get('port')}: {exc}"
+        logger.exception(
+            "Unable to connect to MQTT broker %s:%s: %s",
+            cfg.get("server_url"),
+            cfg.get("port"),
+            exc,
+            extra={"file_only": True},
+        )
+        msg = f"MQTT connection failed ({type(exc).__name__})"
         if throttler:
             throttler.log_error(logger, "mqtt_connect", msg)
         else:

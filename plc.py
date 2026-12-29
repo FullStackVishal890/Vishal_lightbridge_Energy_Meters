@@ -20,8 +20,10 @@ plc_out = ""
 def check_controller_availability(timeout_seconds: float = 10.0) -> bool:
     """Probe controllers once with a bounded timeout (non-blocking startup check)."""
     global plc_in, plc_out
-    all_ok = True
-    for controller in gvl.parameter_list[0]["controllers"]:
+    controllers = gvl.parameter_list[0]["controllers"]
+    connected = 0
+    unavailable = []
+    for controller in controllers:
         net_id = controller["controller_net_id"]
         name = controller.get("controller_name", net_id)
         conn = None
@@ -31,19 +33,37 @@ def check_controller_availability(timeout_seconds: float = 10.0) -> bool:
                 conn.set_timeout(int(timeout_seconds * 1000))
             conn.open()
             available = conn.read_by_name("GVL.controller_available", pyads.PLCTYPE_BOOL)
-            logger.info("Controller %s (%s) available=%s", name, net_id, available)
+            logger.info("Controller %s (%s) available=%s", name, net_id, available, extra={"file_only": True})
             plc_in = conn
             plc_out = conn
+            connected += 1
         except Exception as exc:
-            logger.warning("Controller %s (%s) unavailable at startup: %s", name, net_id, exc)
-            all_ok = False
+            logger.warning("Controller %s (%s) unavailable at startup: %s", name, net_id, exc, extra={"file_only": True})
+            unavailable.append(name)
         finally:
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
-    return all_ok
+
+    total = len(controllers)
+    if unavailable:
+        logger.warning(
+            "Controllers: %d/%d connected; unavailable: %s",
+            connected,
+            total,
+            ", ".join(unavailable),
+            extra={"terminal": True},
+        )
+    else:
+        logger.info(
+            "Controllers: %d/%d connected",
+            connected,
+            total,
+            extra={"terminal": True},
+        )
+    return not unavailable
 
 
 def poll_controllers(

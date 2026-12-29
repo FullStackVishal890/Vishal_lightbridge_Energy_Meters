@@ -84,6 +84,7 @@ class SyncWorker:
             self.batch_size,
             self.mysql_cfg["table"],
             next_dt,
+            extra={"file_only": True},
         )
 
     def join(self, timeout: float = 10.0) -> None:
@@ -113,7 +114,7 @@ class SyncWorker:
             next_dt = (datetime.now(self.tz) + timedelta(seconds=self.sync_interval_seconds)).strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
-            logger.info("Next MySQL sync scheduled at %s", next_dt)
+            logger.info("Next MySQL sync scheduled at %s", next_dt, extra={"file_only": True})
 
     def sync_once(self) -> Dict[str, int]:
         """Sync all pending batches from SQLite to MySQL. Returns summary counts."""
@@ -159,16 +160,35 @@ class SyncWorker:
                     stats[k] += v
             except mysql.connector.Error as exc:
                 stats["connection_errors"] += 1
+                pending = self.sqlite_store.count_pending()
+                logger.exception(
+                    "MySQL sync connection/query error (pending=%d): %s",
+                    pending,
+                    exc,
+                    extra={"file_only": True},
+                )
+                reason = f"MySQL error {exc.errno}" if getattr(exc, "errno", None) else type(exc).__name__
                 self.throttler.log_error(
                     logger,
                     "mysql_connect",
-                    f"MySQL sync connection/query error (will retry next cycle; pending rows preserved): {exc}",
+                    f"MySQL sync failed: {reason} (pending={pending})",
                 )
                 break
             finally:
                 if conn is not None and conn.is_connected():
                     conn.close()
 
+        next_dt = (datetime.now(self.tz) + timedelta(seconds=self.sync_interval_seconds)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+        if stats["connection_errors"] == 0:
+            synced = stats["inserted"] + stats["already_synced"]
+            logger.info(
+                "MySQL sync: %d rows synced (next=%s)",
+                synced,
+                next_dt,
+                extra={"terminal": True},
+            )
         if any(stats[k] > 0 for k in ("inserted", "already_synced", "conflicts", "invalid", "cleared")):
             logger.info(
                 "Sync cycle complete: inserted=%d, already_synced=%d, cleared_from_sqlite=%d, conflicts=%d, invalid=%d, pending_remaining=%d",
@@ -178,9 +198,10 @@ class SyncWorker:
                 stats["conflicts"],
                 stats["invalid"],
                 self.sqlite_store.count_pending(),
+                extra={"file_only": True},
             )
         else:
-            logger.info("Sync cycle complete: no pending records to sync")
+            logger.info("Sync cycle complete: no pending records to sync", extra={"file_only": True})
         return stats
 
     def _fetch_existing_map(

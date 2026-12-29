@@ -1,6 +1,6 @@
 """Main entry point for lightbridge_Energy_Meters."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import logging
 import signal
@@ -40,7 +40,12 @@ def run() -> int:
     setup_logging(cfg["logging"])
     throttler = ErrorThrottler(cooldown_seconds=cfg["logging"]["error_cooldown_seconds"])
 
-    logger.info("Starting lightbridge_Energy_Meters")
+    logger.info(
+        "Starting lightbridge_Energy_Meters (collection=%ss, sync=%ss)",
+        int(cfg["intervals"]["collection_interval_seconds"]),
+        int(cfg["intervals"]["sync_interval_seconds"]),
+        extra={"terminal": True},
+    )
     logger.info(
         "Config loaded | mysql=%s:%s/%s table=%s | sqlite=%s | collection_interval=%ss | sync_interval=%ss | reset_meter_values=%s",
         cfg["mysql"]["host"],
@@ -51,6 +56,7 @@ def run() -> int:
         int(cfg["intervals"]["collection_interval_seconds"]),
         int(cfg["intervals"]["sync_interval_seconds"]),
         cfg["plc"]["enable_reset_meter_values"],
+        extra={"file_only": True},
     )
 
     gvl.controller_port = cfg["plc"]["controller_port"]
@@ -59,7 +65,7 @@ def run() -> int:
     stop_event = threading.Event()
 
     def _signal_handler(signum, _frame):
-        logger.info("Received signal %s; initiating clean shutdown...", signum)
+        logger.info("Received signal %s; initiating clean shutdown...", signum, extra={"file_only": True})
         stop_event.set()
 
     signal.signal(signal.SIGINT, _signal_handler)
@@ -68,7 +74,7 @@ def run() -> int:
     sqlite_store = SQLiteStore(cfg["sqlite"]["path"], timezone_name=cfg["plc"]["timezone"])
     pending_at_startup = sqlite_store.count_pending()
     if pending_at_startup > 0:
-        logger.info("Found %d pending readings in SQLite from previous run", pending_at_startup)
+        logger.info("Found %d pending readings in SQLite from previous run", pending_at_startup, extra={"file_only": True})
 
     sync_worker = SyncWorker(
         sqlite_store=sqlite_store,
@@ -119,6 +125,7 @@ def run() -> int:
                         "Readings received: %d meters (failed_controllers=%d)",
                         len(db_readings),
                         failed_ctrls,
+                        extra={"file_only": True},
                     )
 
                 if mqtt_requested:
@@ -130,7 +137,7 @@ def run() -> int:
                         },
                     }
                     if mqtt.publish(device_type["mqtt_topic"], json.dumps(payload)):
-                        logger.info("Published MQTT snapshot to %s", device_type["mqtt_topic"])
+                        logger.info("Published MQTT snapshot to %s", device_type["mqtt_topic"], extra={"file_only": True})
                     gvl.sendMqttData = False
 
                 if collection_due and db_readings:
@@ -138,29 +145,49 @@ def run() -> int:
                         inserted, dups, conflicts = sqlite_store.save_readings(db_readings)
                         # Advance last_collection_time ONLY after SQLite write succeeds
                         last_collection_time = now
+                        next_dt = (
+                            datetime.now(ZoneInfo(cfg["plc"]["timezone"]))
+                            + timedelta(seconds=collection_interval)
+                        ).strftime("%Y-%m-%d %H:%M:%S")
+                        throttler.clear(logger, "collection_cycle", "Collection recovered")
+                        throttler.clear(logger, "sqlite_write", "SQLite write recovered")
+                        logger.info(
+                            "Collection: %d records saved (next=%s)",
+                            len(db_readings),
+                            next_dt,
+                            extra={"terminal": True},
+                        )
                         logger.info(
                             "Saved to SQLite: inserted=%d, identical_dups=%d, conflicts=%d, total_pending=%d",
                             inserted,
                             dups,
                             conflicts,
                             sqlite_store.count_pending(),
+                            extra={"file_only": True},
                         )
                     except Exception as exc:
                         # Do NOT advance last_collection_time; retry on next loop
+                        logger.exception("SQLite write failed: %s", exc, extra={"file_only": True})
                         throttler.log_error(
                             logger,
                             "sqlite_write",
-                            f"SQLite write failed (will retry; last-read time not advanced): {exc}",
+                            f"Collection failed: SQLite write error ({type(exc).__name__})",
                         )
+                elif collection_due and not db_readings:
+                    throttler.log_error(
+                        logger,
+                        "collection_cycle",
+                        f"Collection failed: no readings collected ({failed_ctrls} controller(s) unavailable)",
+                    )
 
             _handle_reset_meter_values(cfg, gvl.parameter_list[0]["controllers"])
             stop_event.wait(timeout=loop_sleep)
     finally:
-        logger.info("Shutting down MQTT and MySQL sync worker...")
+        logger.info("Shutting down MQTT and MySQL sync worker...", extra={"file_only": True})
         mqtt.disconnect()
         stop_event.set()
         sync_worker.join(timeout=10.0)
-        logger.info("Shutdown complete")
+        logger.info("Shutdown complete", extra={"file_only": True})
 
     return 0
 
