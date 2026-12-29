@@ -518,3 +518,86 @@ def test_finds_env_when_run_from_different_working_directory(tmp_path):
         check=True,
     )
     assert res.stdout.strip() == "4"
+
+
+def _write_valid_env_and_cfg(tmp_path, timezone_value="Asia/Kolkata"):
+    env_file = tmp_path / ".env"
+    cfg_file = tmp_path / "config.json"
+    env_file.write_text(
+        "\n".join(
+            [
+                "MYSQL_HOST=localhost",
+                "MYSQL_PORT=3306",
+                "MYSQL_USER=user",
+                "MYSQL_PASSWORD=pass",
+                "MYSQL_DATABASE=db",
+                "MQTT_BROKER_URL=localhost",
+                "MQTT_PORT=1883",
+                "MQTT_USERNAME=user",
+                "MQTT_PASSWORD=pass",
+                "PLC_NET_ID_ELECTRIC_PANEL_ROOM=192.168.1.10.1.1",
+                "PLC_NET_ID_DOMESTIC_FLUSHING=192.168.1.11.1.1",
+                "PLC_NET_ID_FIRE_PUMPS=192.168.1.12.1.1",
+                "PLC_NET_ID_UB_JET_FAN=192.168.1.13.1.1",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "mysql": {"table": "lightbridge_test_electric_meters", "connect_timeout_seconds": 10},
+                "sqlite": {"path": "data/test.db"},
+                "intervals": {
+                    "collection_interval_seconds": 600,
+                    "sync_interval_seconds": 1800,
+                    "sync_batch_size": 100,
+                    "loop_sleep_seconds": 2,
+                    "plc_poll_timeout_seconds": 10,
+                    "mqtt_retry_seconds": 30,
+                },
+                "plc": {
+                    "controller_port": 851,
+                    "enable_reset_meter_values": False,
+                    "timezone": timezone_value,
+                    "controllers": {
+                        "ELECTRIC-PANEL-ROOM-CX": {"net_id_env": "PLC_NET_ID_ELECTRIC_PANEL_ROOM"},
+                        "DOMESTIC-FLUSHING-CX": {"net_id_env": "PLC_NET_ID_DOMESTIC_FLUSHING"},
+                        "FIRE-PUMPS-CX": {"net_id_env": "PLC_NET_ID_FIRE_PUMPS"},
+                        "UB-JET-FAN": {"net_id_env": "PLC_NET_ID_UB_JET_FAN"},
+                    },
+                },
+                "logging": {
+                    "file": "logs/test.log",
+                    "level": "INFO",
+                    "max_bytes": 1048576,
+                    "backup_count": 2,
+                    "error_cooldown_seconds": 60,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return str(env_file), str(cfg_file)
+
+
+def test_invalid_timezone_name_is_rejected(tmp_path):
+    env_path, cfg_path = _write_valid_env_and_cfg(tmp_path, timezone_value="Asia/Kolkataa")
+    with pytest.raises(ConfigError, match="Asia/Kolkataa.*is not a valid IANA timezone"):
+        load_and_validate_config(env_path, cfg_path)
+
+
+def test_unavailable_timezone_database_reports_tzdata_hint(tmp_path, monkeypatch):
+    import config_loader
+    from zoneinfo import ZoneInfoNotFoundError
+
+    env_path, cfg_path = _write_valid_env_and_cfg(tmp_path, timezone_value="Asia/Kolkata")
+
+    def _raise_not_found(_name):
+        raise ZoneInfoNotFoundError("No time zone found")
+
+    monkeypatch.setattr(config_loader, "ZoneInfo", _raise_not_found)
+    monkeypatch.setattr(config_loader, "available_timezones", lambda: set())
+
+    with pytest.raises(ConfigError, match="py -m pip install tzdata"):
+        load_and_validate_config(env_path, cfg_path)

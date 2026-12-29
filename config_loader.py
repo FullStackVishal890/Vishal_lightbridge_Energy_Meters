@@ -5,7 +5,7 @@ import os
 import re
 import sys
 from typing import Any, Dict, Optional
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 from dotenv import dotenv_values
 
 if getattr(sys, "frozen", False):
@@ -166,10 +166,21 @@ def load_and_validate_config(
     if not isinstance(plc_cfg.get("enable_reset_meter_values"), bool):
         errors.append("config.json: plc.enable_reset_meter_values must be a boolean")
     tz_name = plc_cfg.get("timezone", "Asia/Kolkata")
-    try:
-        ZoneInfo(tz_name)
-    except (ZoneInfoNotFoundError, Exception):
-        errors.append(f"config.json: plc.timezone '{tz_name}' is not a valid IANA timezone")
+    if not isinstance(tz_name, str) or not tz_name.strip():
+        errors.append(f"config.json: plc.timezone {tz_name!r} is not a valid IANA timezone")
+    else:
+        try:
+            ZoneInfo(tz_name)
+        except ZoneInfoNotFoundError:
+            if not available_timezones():
+                errors.append(
+                    "config.json: plc.timezone cannot be validated because the IANA timezone database is unavailable; "
+                    "run 'py -m pip install tzdata'"
+                )
+            else:
+                errors.append(f"config.json: plc.timezone '{tz_name}' is not a valid IANA timezone")
+        except ValueError:
+            errors.append(f"config.json: plc.timezone '{tz_name}' is not a valid IANA timezone")
 
     controllers_net_ids: Dict[str, str] = {}
     ctrl_map = plc_cfg.get("controllers")
