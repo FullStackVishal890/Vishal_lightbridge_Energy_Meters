@@ -151,44 +151,52 @@ class SQLiteStore:
                                 ),
                             )
                             inserted += 1
-                        except sqlite3.IntegrityError:
-                            existing = conn.execute(
-                                """
-                                SELECT meter_id, meter_name, total_watts, power_factor,
-                                       VLL_average, VLN_average, avg_ampere, kwh, dt
-                                FROM meter_readings
-                                WHERE meter_id = ? AND dt = ?
-                                """,
-                                (row["meter_id"], row["dt"]),
-                            ).fetchone()
-                            if existing and values_match(row, dict(existing)):
-                                identical_dups += 1
-                            else:
-                                conn.execute(
+                        except sqlite3.IntegrityError as exc:
+                            err_msg = str(exc)
+                            if "UNIQUE constraint failed" in err_msg:
+                                existing = conn.execute(
                                     """
-                                    INSERT INTO failed_records (
-                                        original_id, meter_id, meter_name, total_watts, power_factor,
-                                        VLL_average, VLN_average, avg_ampere, kwh, dt,
-                                        reason, existing_mysql_values, failed_at
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    SELECT meter_id, meter_name, total_watts, power_factor,
+                                           VLL_average, VLN_average, avg_ampere, kwh, dt
+                                    FROM meter_readings
+                                    WHERE meter_id = ? AND dt = ?
                                     """,
-                                    (
-                                        None,
-                                        row.get("meter_id"),
-                                        row.get("meter_name"),
-                                        row.get("total_watts"),
-                                        row.get("power_factor"),
-                                        row.get("VLL_average"),
-                                        row.get("VLN_average"),
-                                        row.get("avg_ampere"),
-                                        row.get("kwh"),
-                                        row.get("dt"),
-                                        "Local SQLite duplicate key with differing values",
-                                        json.dumps(dict(existing)) if existing else None,
-                                        created_at,
-                                    ),
-                                )
-                                conflicts += 1
+                                    (row["meter_id"], row["dt"]),
+                                ).fetchone()
+                                if existing and values_match(row, dict(existing)):
+                                    identical_dups += 1
+                                    continue
+                                reason = "Local SQLite duplicate key with differing values"
+                                existing_json = json.dumps(dict(existing)) if existing else None
+                            else:
+                                reason = f"SQLite IntegrityError: {err_msg}"
+                                existing_json = None
+
+                            conn.execute(
+                                """
+                                INSERT INTO failed_records (
+                                    original_id, meter_id, meter_name, total_watts, power_factor,
+                                    VLL_average, VLN_average, avg_ampere, kwh, dt,
+                                    reason, existing_mysql_values, failed_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    None,
+                                    row.get("meter_id"),
+                                    row.get("meter_name"),
+                                    row.get("total_watts"),
+                                    row.get("power_factor"),
+                                    row.get("VLL_average"),
+                                    row.get("VLN_average"),
+                                    row.get("avg_ampere"),
+                                    row.get("kwh"),
+                                    row.get("dt"),
+                                    reason,
+                                    existing_json,
+                                    created_at,
+                                ),
+                            )
+                            conflicts += 1
                 return (inserted, identical_dups, conflicts)
             finally:
                 conn.close()

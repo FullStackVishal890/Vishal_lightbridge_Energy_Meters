@@ -77,7 +77,7 @@
 
 ## 5. Test Results
 
-All 8 automated tests in `tests/test_pipeline.py` ran and **passed** (`8 passed in 6.48s`) against real SQLite and the live AWS MySQL test table `lightbridge_test_electric_meters`:
+All 10 automated tests in `tests/test_pipeline.py` ran and **passed** (`10 passed in 5.14s`) against real SQLite and the live AWS MySQL test table `lightbridge_test_electric_meters`:
 
 | Test Case | Result | Notes |
 | :--- | :--- | :--- |
@@ -86,14 +86,17 @@ All 8 automated tests in `tests/test_pipeline.py` ran and **passed** (`8 passed 
 | App restart with pending data | **PASSED** | Fresh `SQLiteStore` instance picked up pending row and synced to MySQL. |
 | Duplicate and conflicting records | **PASSED** | Identical duplicate cleared as synced; conflicting value kept MySQL untouched and moved local row to `failed_records`. |
 | One invalid record in a batch | **PASSED** | Invalid `dt` record moved to `failed_records`; the other 2 valid records synced to MySQL. |
+| SQLite `NaN` constraint error reason | **PASSED** | Verified `NOT NULL constraint failed` is recorded accurately in `failed_records` instead of a misleading duplicate-conflict message. |
 | SQLite write failure | **PASSED** | `OperationalError` raised cleanly without advancing collection state. |
-| Unreachable meter / controller | **PASSED** | Mocked `pyads.Connection` failure on controller 1 still collected healthy controller 2. |
+| Unreachable controller | **PASSED** | Mocked `pyads.Connection` failure on controller 1 still collected healthy controller 2. |
+| Unreachable single meter on healthy controller | **PASSED** | Mocked single-meter read failure did not stop other meters on the same controller. |
 | Missing / placeholder config values | **PASSED** | Missing `.env` and `CHANGE_ME` values raised `ConfigError`. |
 | `main.py` startup smoke test | **PASSED** | Started cleanly, logged active MySQL table and intervals, and handled unreachable PLC/MQTT without crashing. |
 
 ### Could Not Test Live
 - **Live Beckhoff PLC ADS hardware**: No physical PLC on this machine's network (`Failed to open port on AMS router`), so PLC polling was tested with a mocked `pyads.Connection`.
 - **Live MQTT broker**: `../config.json` had `CHANGE_ME` for MQTT, so live MQTT publish/subscribe could not be tested against a broker.
+- **Alerts table (`lightbridge_test_alerts_electric_meters`)**: Not applicable — no electric-meter alert table or alert logic exists in this codebase.
 
 ---
 

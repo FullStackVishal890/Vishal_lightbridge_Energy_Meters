@@ -352,3 +352,71 @@ def test_missing_and_placeholder_config_validation(tmp_path):
     cfg_file.write_text(json.dumps({}), encoding="utf-8")
     with pytest.raises(ConfigError, match="MYSQL_HOST"):
         load_and_validate_config(str(env_file), str(cfg_file))
+
+
+def test_unreachable_single_meter_does_not_stop_other_meters_on_same_controller():
+    controllers = [
+        {
+            "controller_name": "SHARED-CTRL",
+            "controller_net_id": "192.168.20.55.1.1",
+            "items": [
+                {
+                    "id": "em_bad_meter",
+                    "name": "Bad Meter",
+                    "parameters": [
+                        {"PLCVariableName": "bad_w", "PLCVariableDataType": pyads.PLCTYPE_REAL, "MQTTVariableName": "totalWatts", "columnName": "total_watts", "dbWrite": True},
+                    ],
+                },
+                {
+                    "id": "em_good_meter",
+                    "name": "Good Meter",
+                    "parameters": [
+                        {"PLCVariableName": "w", "PLCVariableDataType": pyads.PLCTYPE_REAL, "MQTTVariableName": "totalWatts", "columnName": "total_watts", "dbWrite": True},
+                        {"PLCVariableName": "pf", "PLCVariableDataType": pyads.PLCTYPE_REAL, "MQTTVariableName": "powerFactor", "columnName": "power_factor", "dbWrite": True},
+                        {"PLCVariableName": "vll", "PLCVariableDataType": pyads.PLCTYPE_REAL, "MQTTVariableName": "VLLAverage", "columnName": "VLL_average", "dbWrite": True},
+                        {"PLCVariableName": "vln", "PLCVariableDataType": pyads.PLCTYPE_REAL, "MQTTVariableName": "VLNAverage", "columnName": "VLN_average", "dbWrite": True},
+                        {"PLCVariableName": "amp", "PLCVariableDataType": pyads.PLCTYPE_REAL, "MQTTVariableName": "avgAmp", "columnName": "avg_ampere", "dbWrite": True},
+                        {"PLCVariableName": "kwh", "PLCVariableDataType": pyads.PLCTYPE_REAL, "MQTTVariableName": "Kwh", "columnName": "kwh", "dbWrite": True},
+                    ],
+                },
+            ],
+        }
+    ]
+
+    class FakeConn:
+        def __init__(self, net_id, port):
+            pass
+
+        def set_timeout(self, ms):
+            pass
+
+        def open(self):
+            pass
+
+        def read_by_name(self, name, dtype):
+            if name == "GVL.bad_w":
+                raise OSError("Meter read timeout")
+            return 55.0
+
+        def close(self):
+            pass
+
+    with mock.patch("plc.pyads.Connection", FakeConn):
+        db_readings, mqtt_items, failed_ctrls = plc.poll_controllers(
+            controllers, port=851, poll_timeout_seconds=5, throttler=ErrorThrottler(0)
+        )
+
+    assert failed_ctrls == 0
+    assert len(db_readings) == 1
+    assert db_readings[0]["meter_id"] == "em_good_meter"
+
+
+def test_sqlite_nan_records_actual_constraint_reason(tmp_path):
+    db_path = str(tmp_path / "nan_reason.db")
+    store = SQLiteStore(db_path)
+    inserted, dups, conflicts = store.save_readings([_sample_reading("test_em_nan", total_watts=float("nan"))])
+    assert (inserted, dups, conflicts) == (0, 0, 1)
+    conn = sqlite3.connect(db_path)
+    reason = conn.execute("SELECT reason FROM failed_records").fetchone()[0]
+    conn.close()
+    assert "NOT NULL constraint failed" in reason
