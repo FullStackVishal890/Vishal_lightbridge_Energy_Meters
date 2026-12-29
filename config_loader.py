@@ -3,11 +3,16 @@
 import json
 import os
 import re
+import sys
 from typing import Any, Dict, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dotenv import dotenv_values
 
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    PROJECT_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+
 DEFAULT_ENV_PATH = os.path.join(PROJECT_DIR, ".env")
 DEFAULT_CONFIG_PATH = os.path.join(PROJECT_DIR, "config.json")
 
@@ -23,6 +28,20 @@ def _is_missing_or_placeholder(val: Optional[str]) -> bool:
     if val is None:
         return True
     return str(val).strip() in _PLACEHOLDER_VALUES
+
+
+def is_valid_ams_net_id(val: str) -> bool:
+    """Return True if val is 6 dot-separated integers from 0 to 255."""
+    parts = str(val).strip().split(".")
+    if len(parts) != 6:
+        return False
+    for part in parts:
+        if not part.isdigit():
+            return False
+        num = int(part)
+        if num < 0 or num > 255:
+            return False
+    return True
 
 
 def _parse_bool(val: Any, default: bool = False) -> bool:
@@ -152,6 +171,27 @@ def load_and_validate_config(
     except (ZoneInfoNotFoundError, Exception):
         errors.append(f"config.json: plc.timezone '{tz_name}' is not a valid IANA timezone")
 
+    controllers_net_ids: Dict[str, str] = {}
+    ctrl_map = plc_cfg.get("controllers")
+    if not isinstance(ctrl_map, dict) or not ctrl_map:
+        errors.append("config.json: plc.controllers must be a non-empty mapping of controller names")
+    else:
+        for ctrl_name, ctrl_meta in ctrl_map.items():
+            if not isinstance(ctrl_meta, dict) or not isinstance(ctrl_meta.get("net_id_env"), str) or not ctrl_meta["net_id_env"].strip():
+                errors.append(f"config.json: plc.controllers['{ctrl_name}'].net_id_env must be a non-empty string")
+                continue
+            env_var = ctrl_meta["net_id_env"].strip()
+            raw_net_id = env_vals.get(env_var)
+            if _is_missing_or_placeholder(raw_net_id):
+                errors.append(f".env: missing or placeholder value for {env_var} (controller {ctrl_name})")
+            elif not is_valid_ams_net_id(str(raw_net_id)):
+                errors.append(
+                    f".env: {env_var} ({raw_net_id!r}) for controller {ctrl_name} must be a valid AMS Net ID "
+                    "(six numbers 0-255 separated by dots, e.g. 192.168.20.55.1.1)"
+                )
+            else:
+                controllers_net_ids[ctrl_name] = str(raw_net_id).strip()
+
     # Validate logging section
     log_cfg = raw_cfg["logging"]
     if not isinstance(log_cfg.get("file"), str) or not log_cfg["file"].strip():
@@ -200,6 +240,7 @@ def load_and_validate_config(
             "controller_port": int(plc_cfg["controller_port"]),
             "enable_reset_meter_values": bool(plc_cfg["enable_reset_meter_values"]),
             "timezone": tz_name,
+            "controllers": controllers_net_ids,
         },
         "logging": {
             "file": _resolve_path(log_cfg["file"].strip()),

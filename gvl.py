@@ -4,12 +4,13 @@ import json
 import os
 
 import os
+from config_loader import ConfigError, load_and_validate_config
+
 client_id = 15
 location_id=7
 zone_id=11
 zone_name=''
 
-#controller_net_id="5.103.235.210.1.1"
 controller_port = 851 # use 801 for tc2, use 851 for tc3
 plc_val_prefix = '.' # use . for tc2, use .GVL for tc3
 
@@ -28,7 +29,7 @@ parameter_list = [
         "controllers" : [
             {
                 "controller_name": "ELECTRIC-PANEL-ROOM-CX",
-                "controller_net_id": '192.168.20.55.1.1',
+                "controller_net_id": "",
                 "dbWrite" : True,
                 "controllerObj": None,
                 "items" : [
@@ -2285,7 +2286,7 @@ parameter_list = [
                {
             
                 "controller_name": "DOMESTIC-FLUSHING-CX",
-                "controller_net_id": '192.168.20.60.1.1',
+                "controller_net_id": "",
                 "dbWrite" : True,
                 "controllerObj": None,
                 "items" :
@@ -2625,7 +2626,7 @@ parameter_list = [
             {
             
                 "controller_name": "FIRE-PUMPS-CX",
-                "controller_net_id": '192.168.20.56.1.1',
+                "controller_net_id": "",
                 "dbWrite" : True,
                 "controllerObj": None,
                 "items" :
@@ -2700,7 +2701,7 @@ parameter_list = [
              {
             
                 "controller_name": "UB-JET-FAN",
-                "controller_net_id": '192.168.20.62.1.1',
+                "controller_net_id": "",
                 "dbWrite" : True,
                 "controllerObj": None,
                 "items" :
@@ -2790,3 +2791,16 @@ temperature_difference_trigger = 0.005
 fan_trigger_temperature = 30
 fan_mode = 0 #0- auto,1-manual
 fan_status=0
+
+
+def apply_controller_net_ids(net_ids_by_name: dict) -> None:
+    """Populate controller_net_id on each controller in parameter_list from validated config."""
+    for device_group in parameter_list:
+        for controller in device_group.get("controllers", []):
+            ctrl_name = controller.get("controller_name")
+            if ctrl_name not in net_ids_by_name:
+                raise ConfigError(f"Missing controller_net_id in config for controller '{ctrl_name}'")
+            controller["controller_net_id"] = net_ids_by_name[ctrl_name]
+
+
+apply_controller_net_ids(load_and_validate_config()["plc"]["controllers"])

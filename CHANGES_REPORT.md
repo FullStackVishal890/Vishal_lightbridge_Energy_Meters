@@ -28,7 +28,7 @@
 | `main.py` | Infinite blocking startup, leaked ADS connections every 2s, wrote `GVL.resetMeterValues` every 2s, blocked on MySQL inside collection loop, ended with `input("")`. | Validates config, starts `SyncWorker`, runs bounded non-blocking collection loop, writes SQLite first, gates `resetMeterValues` behind config flag (`false`), and handles `SIGINT`/`SIGTERM` cleanly. | Makes the app read-only by default, non-blocking, and resilient to PLC/DB/MQTT failures. |
 | `plc.py` | `check_controller_availability()` looped forever on startup; no per-controller timeout; leaked connections. | Non-blocking startup probe, `poll_controllers()` with per-controller timeout and `finally: close()`, isolating dead controllers so healthy ones still save data. Legacy lighting functions kept in file per request. | Prevents a single unreachable PLC/meter from hanging the whole app. |
 | `mqtt_service.py` | Called `username_pw_set()` and `tls_set()` *after* `connect()`, blocked forever in `while` loop, crashed on `paho-mqtt` 2.x, recursively called `connect()` in `on_disconnect`. | Compatible with `paho-mqtt` 2.x, sets auth/TLS *before* `connect()`, non-blocking retry via `ensure_connected()`, safe `publish()` and `disconnect()`. | Fixes TLS/auth ordering bug and prevents MQTT downtime from blocking PLC collection. |
-| `gvl.py` | Loaded `../config.json` at import time. | Removed parent `config.json` import; `mqtt_broker_details` and `controller_port` are set by `main.py` from `config_loader`. | Eliminates parent-folder config dependency. |
+| `gvl.py` | Loaded `../config.json` at import time and hardcoded 4 `controller_net_id` values (`192.168.20.55/60/56/62.1.1`). | Removed parent `config.json` import and all hardcoded Net IDs; `apply_controller_net_ids()` populates `controller_net_id` from `config_loader` while keeping `parameter_list` variable names unchanged. | Eliminates parent-folder config dependency and hardcoded PLC addresses. |
 | `database.py` | Loaded `../config.json` and hardcoded `password="root"`. | Removed hardcoded credentials and parent config load; reads from `config_loader` with proper `close()` and logging. | Removes credentials from source code and fixes connection leaks. |
 | `local_to_aws_data_sync.py` | Hardcoded AWS RDS host, user, and password (`Claypot#2202$`) in source code. | Reads credentials from `.env` via `os.getenv()` (kept file for compatibility per request). | Removes exposed production credentials from code/git. |
 
@@ -77,7 +77,7 @@
 
 ## 5. Test Results
 
-All 10 automated tests in `tests/test_pipeline.py` ran and **passed** (`10 passed in 5.14s`) against real SQLite and the live AWS MySQL test table `lightbridge_test_electric_meters`:
+All 18 automated tests in `tests/test_pipeline.py` ran and **passed** (`18 passed in 6.11s`) against real SQLite and the live AWS MySQL test table `lightbridge_test_electric_meters`:
 
 | Test Case | Result | Notes |
 | :--- | :--- | :--- |
@@ -91,11 +91,15 @@ All 10 automated tests in `tests/test_pipeline.py` ran and **passed** (`10 passe
 | Unreachable controller | **PASSED** | Mocked `pyads.Connection` failure on controller 1 still collected healthy controller 2. |
 | Unreachable single meter on healthy controller | **PASSED** | Mocked single-meter read failure did not stop other meters on the same controller. |
 | Missing / placeholder config values | **PASSED** | Missing `.env` and `CHANGE_ME` values raised `ConfigError`. |
+| `gvl.py` loads exact 4 `controller_net_id` values | **PASSED** | Verified `ELECTRIC-PANEL-ROOM-CX`, `DOMESTIC-FLUSHING-CX`, `FIRE-PUMPS-CX`, and `UB-JET-FAN` match original Net IDs. |
+| Invalid AMS Net ID format validation (6 cases) | **PASSED** | `CHANGE_ME`, 4/5/7 octets, `>255`, and non-numeric values all raised `ConfigError`. |
+| Running from a different working directory (service-style) | **PASSED** | Subprocess launched from a temp folder still found `.env` and loaded all 4 controllers. |
 | `main.py` startup smoke test | **PASSED** | Started cleanly, logged active MySQL table and intervals, and handled unreachable PLC/MQTT without crashing. |
 
 ### Could Not Test Live
 - **Live Beckhoff PLC ADS hardware**: No physical PLC on this machine's network (`Failed to open port on AMS router`), so PLC polling was tested with a mocked `pyads.Connection`.
 - **Live MQTT broker**: `../config.json` had `CHANGE_ME` for MQTT, so live MQTT publish/subscribe could not be tested against a broker.
+- **Compiled `.exe` binary**: No PyInstaller executable was built or run; `sys.frozen` path resolution in `config_loader.py` was added by inspection, and external-CWD execution was verified via Python subprocess.
 - **Alerts table (`lightbridge_test_alerts_electric_meters`)**: Not applicable — no electric-meter alert table or alert logic exists in this codebase.
 
 ---

@@ -10,10 +10,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from config_loader import ConfigError, load_and_validate_config
-import gvl
 from logger_setup import ErrorThrottler, setup_logging
-import mqtt_service as mqtt
-import plc
 from sqlite_store import SQLiteStore
 from sync_worker import SyncWorker
 
@@ -35,6 +32,10 @@ def run() -> int:
     except ConfigError as exc:
         print(f"STARTUP CONFIG ERROR: {exc}", file=sys.stderr)
         return 1
+
+    import gvl
+    import mqtt_service as mqtt
+    import plc
 
     setup_logging(cfg["logging"])
     throttler = ErrorThrottler(cooldown_seconds=cfg["logging"]["error_cooldown_seconds"])

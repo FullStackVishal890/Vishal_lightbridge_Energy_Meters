@@ -420,3 +420,101 @@ def test_sqlite_nan_records_actual_constraint_reason(tmp_path):
     reason = conn.execute("SELECT reason FROM failed_records").fetchone()[0]
     conn.close()
     assert "NOT NULL constraint failed" in reason
+
+
+def test_gvl_loads_exact_controller_net_ids_without_hardcoding():
+    import gvl
+    controllers = {c["controller_name"]: c["controller_net_id"] for c in gvl.parameter_list[0]["controllers"]}
+    assert controllers == {
+        "ELECTRIC-PANEL-ROOM-CX": "192.168.20.55.1.1",
+        "DOMESTIC-FLUSHING-CX": "192.168.20.60.1.1",
+        "FIRE-PUMPS-CX": "192.168.20.56.1.1",
+        "UB-JET-FAN": "192.168.20.62.1.1",
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_net_id",
+    [
+        "CHANGE_ME",
+        "192.168.20.55",          # only 4 octets
+        "192.168.20.55.1",        # only 5 octets
+        "192.168.20.55.1.1.1",    # 7 octets
+        "192.168.20.999.1.1",     # octet > 255
+        "192.168.20.abc.1.1",     # non-numeric
+    ],
+)
+def test_invalid_ams_net_id_raises_clear_error(tmp_path, bad_net_id):
+    env_file = tmp_path / ".env"
+    cfg_file = tmp_path / "config.json"
+
+    env_file.write_text(
+        "\n".join(
+            [
+                "MYSQL_HOST=localhost",
+                "MYSQL_PORT=3306",
+                "MYSQL_USER=user",
+                "MYSQL_PASSWORD=pass",
+                "MYSQL_DATABASE=db",
+                "MQTT_BROKER_URL=localhost",
+                "MQTT_PORT=1883",
+                "MQTT_USERNAME=u",
+                "MQTT_PASSWORD=p",
+                f"PLC_NET_ID_ELECTRIC_PANEL_ROOM={bad_net_id}",
+                "PLC_NET_ID_DOMESTIC_FLUSHING=192.168.20.60.1.1",
+                "PLC_NET_ID_FIRE_PUMPS=192.168.20.56.1.1",
+                "PLC_NET_ID_UB_JET_FAN=192.168.20.62.1.1",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "mysql": {"table": "lightbridge_test_electric_meters", "connect_timeout_seconds": 10},
+                "sqlite": {"path": "data/test.db"},
+                "intervals": {
+                    "collection_interval_seconds": 600,
+                    "sync_interval_seconds": 1800,
+                    "sync_batch_size": 100,
+                    "loop_sleep_seconds": 2,
+                    "plc_poll_timeout_seconds": 10,
+                    "mqtt_retry_seconds": 30,
+                },
+                "plc": {
+                    "controller_port": 851,
+                    "enable_reset_meter_values": False,
+                    "timezone": "Asia/Kolkata",
+                    "controllers": {
+                        "ELECTRIC-PANEL-ROOM-CX": {"net_id_env": "PLC_NET_ID_ELECTRIC_PANEL_ROOM"},
+                        "DOMESTIC-FLUSHING-CX": {"net_id_env": "PLC_NET_ID_DOMESTIC_FLUSHING"},
+                        "FIRE-PUMPS-CX": {"net_id_env": "PLC_NET_ID_FIRE_PUMPS"},
+                        "UB-JET-FAN": {"net_id_env": "PLC_NET_ID_UB_JET_FAN"},
+                    },
+                },
+                "logging": {
+                    "file": "logs/test.log",
+                    "level": "INFO",
+                    "max_bytes": 1048576,
+                    "backup_count": 2,
+                    "error_cooldown_seconds": 60,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="PLC_NET_ID_ELECTRIC_PANEL_ROOM"):
+        load_and_validate_config(str(env_file), str(cfg_file))
+
+
+def test_finds_env_when_run_from_different_working_directory(tmp_path):
+    import subprocess
+    res = subprocess.run(
+        [sys.executable, "-c", "import sys; sys.path.insert(0, r'c:\\Vishal\\lightbridge_Energy_Meters'); import gvl; print(len(gvl.parameter_list[0]['controllers']))"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res.stdout.strip() == "4"
