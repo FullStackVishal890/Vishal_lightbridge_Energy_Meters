@@ -670,3 +670,11 @@ def test_record_alert_to_mysql_and_offline_graceful(tmp_path, app_cfg):
         stop_event=stop_event,
     )
     assert offline_worker.record_alert(1, "Offline test alert") is False
+
+
+def test_mqtt_broker_url_normalization():
+    import mqtt_service
+
+    assert mqtt_service._normalize_broker_host("broker.example.com") == "broker.example.com"
+    assert mqtt_service._normalize_broker_host("mqtts://broker.example.com:8883") == "broker.example.com"
+    assert mqtt_service._normalize_broker_host("mqtt://broker.example.com/path") == "broker.example.com"

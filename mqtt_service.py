@@ -5,6 +5,7 @@ import os
 import ssl
 import time
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 import paho.mqtt.client as mqtt
 
@@ -87,6 +88,24 @@ mqttc.on_disconnect = on_disconnect
 mqttc.on_publish = on_publish
 mqttc.on_subscribe = on_subscribe
 
+def _normalize_broker_host(server_url: str) -> str:
+    """Extract hostname from server_url if a scheme (e.g. mqtts://) was provided."""
+    raw = str(server_url).strip()
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.hostname:
+            return parsed.hostname
+    return raw.split("/")[0].split(":")[0].strip()
+
+def _normalize_broker_host(server_url: str) -> str:
+    """Extract hostname from server_url if a scheme (e.g. mqtts://) was provided."""
+    raw = str(server_url).strip()
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.hostname:
+            return parsed.hostname
+    return raw.split("/")[0].split(":")[0].strip()
+
 
 def connect(
     mqtt_cfg: Optional[Dict[str, Any]] = None,
@@ -108,14 +127,15 @@ def connect(
             mqttc.tls_set(tls_version=ssl.PROTOCOL_TLSv1_2)
             _tls_configured = True
 
+        broker_host = _normalize_broker_host(cfg["server_url"])
         logger.info(
             "Connecting to MQTT broker %s:%s (tls=%s)",
-            cfg["server_url"],
+            broker_host,
             cfg["port"],
             bool(cfg.get("use_tls")),
             extra={"file_only": True},
         )
-        mqttc.connect(cfg["server_url"], int(cfg["port"]), keepalive=60)
+        mqttc.connect(broker_host, int(cfg["port"]), keepalive=60)
         if not _loop_started:
             mqttc.loop_start()
             _loop_started = True
