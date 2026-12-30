@@ -42,9 +42,7 @@ class MySQLPoolManager:
             autocommit=False,
         )
         logger.info(
-            "Initialized MySQL connection pool (host=%s:%s, db=%s, pool_size=%d, connect_timeout=%ss)",
-            self.mysql_cfg["host"],
-            self.mysql_cfg["port"],
+            "Initialized MySQL connection pool (db=%s, pool_size=%d, connect_timeout=%ss)",
             self.mysql_cfg["database"],
             pool_size,
             connect_timeout,

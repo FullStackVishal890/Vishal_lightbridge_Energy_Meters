@@ -51,7 +51,6 @@ def test_mqtt_bad_hostname_and_unreachable_non_blocking_bounded_queue():
     throttler = ErrorThrottler(cooldown_seconds=60)
     bad_cfg = {
         "host": "nonexistent.invalid.local",
-        "server_url": "nonexistent.invalid.local",
         "port": 1883,
         "user": "u",
         "pass": "p",
@@ -91,10 +90,10 @@ def test_mqtt_broker_rejects_scheme_and_port(tmp_path):
                 "MQTT_USERNAME=u",
                 "MQTT_PASSWORD=p",
                 "MQTT_USE_TLS=false",
-                "PLC_NET_ID_ELECTRIC_PANEL_ROOM=192.168.20.55.1.1",
-                "PLC_NET_ID_DOMESTIC_FLUSHING=192.168.20.60.1.1",
-                "PLC_NET_ID_FIRE_PUMPS=192.168.20.56.1.1",
-                "PLC_NET_ID_UB_JET_FAN=192.168.20.62.1.1",
+                "PLC_NET_ID_ELECTRIC_PANEL_ROOM=192.0.2.10.1.1",
+                "PLC_NET_ID_DOMESTIC_FLUSHING=192.0.2.11.1.1",
+                "PLC_NET_ID_FIRE_PUMPS=192.0.2.12.1.1",
+                "PLC_NET_ID_UB_JET_FAN=192.0.2.13.1.1",
             ]
         ),
         encoding="utf-8",
@@ -108,7 +107,7 @@ def test_plc_ads_batch_read_isolates_error_string_and_saves_healthy_meters():
     controllers = [
         {
             "controller_name": "CTRL-1",
-            "controller_net_id": "192.168.20.55.1.1",
+            "controller_net_id": "192.0.2.10.1.1",
             "items": [
                 {
                     "id": "em_ok",
@@ -390,10 +389,10 @@ def test_mqtt_ca_cert_validation_and_tls_setup(tmp_path):
         "MQTT_USERNAME=emqx_user",
         "MQTT_PASSWORD=emqx_pass",
         "MQTT_USE_TLS=true",
-        "PLC_NET_ID_ELECTRIC_PANEL_ROOM=192.168.20.55.1.1",
-        "PLC_NET_ID_DOMESTIC_FLUSHING=192.168.20.60.1.1",
-        "PLC_NET_ID_FIRE_PUMPS=192.168.20.56.1.1",
-        "PLC_NET_ID_UB_JET_FAN=192.168.20.62.1.1",
+        "PLC_NET_ID_ELECTRIC_PANEL_ROOM=192.0.2.10.1.1",
+        "PLC_NET_ID_DOMESTIC_FLUSHING=192.0.2.11.1.1",
+        "PLC_NET_ID_FIRE_PUMPS=192.0.2.12.1.1",
+        "PLC_NET_ID_UB_JET_FAN=192.0.2.13.1.1",
     ]
 
     # Missing CA cert path must fail validation

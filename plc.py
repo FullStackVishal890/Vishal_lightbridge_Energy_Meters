@@ -39,10 +39,10 @@ def check_controller_availability(timeout_seconds: float = 2.0) -> bool:
                 conn.set_timeout(int(timeout_seconds * 1000))
             conn.open()
             available = conn.read_by_name("GVL.controller_available", pyads.PLCTYPE_BOOL)
-            logger.info("Controller %s (%s) available=%s", name, net_id, available, extra={"file_only": True})
+            logger.info("Controller %s available=%s", name, available, extra={"file_only": True})
             connected += 1
         except Exception as exc:
-            logger.warning("Controller %s (%s) unavailable at startup: %s", name, net_id, exc, extra={"file_only": True})
+            logger.warning("Controller %s unavailable at startup: %s", name, exc, extra={"file_only": True})
             unavailable.append(name)
         finally:
             if conn is not None:
@@ -149,10 +149,10 @@ def poll_controllers(
                 plc_obj.set_timeout(int(read_timeout_seconds * 1000))
             plc_obj.open()
             if throttler:
-                throttler.clear(logger, ctrl_key, f"PLC controller {ctrl_name} ({net_id}) reconnected")
+                throttler.clear(logger, ctrl_key, f"PLC controller {ctrl_name} reconnected")
         except Exception as exc:
             failed_controllers += 1
-            msg = f"Failed to connect to PLC controller {ctrl_name} ({net_id}:{port}): {exc}"
+            msg = f"Failed to connect to PLC controller {ctrl_name} (port={port}): {exc}"
             if throttler:
                 throttler.log_error(logger, ctrl_key, msg)
             else:
@@ -177,7 +177,7 @@ def poll_controllers(
                 )
             except TimeoutError as exc:
                 failed_controllers += 1
-                msg = f"Polling timeout ({poll_timeout_seconds}s) exceeded for controller {ctrl_name} ({net_id}): {exc}"
+                msg = f"Polling timeout ({poll_timeout_seconds}s) exceeded for controller {ctrl_name}: {exc}"
                 if throttler:
                     throttler.log_error(logger, f"{ctrl_key}_timeout", msg)
                 else:
@@ -185,9 +185,8 @@ def poll_controllers(
                 continue
             except Exception as exc:
                 logger.warning(
-                    "ADS batch read failed on %s (%s), falling back to per-variable reads: %s",
+                    "ADS batch read failed on %s, falling back to per-variable reads: %s",
                     ctrl_name,
-                    net_id,
                     exc,
                     extra={"file_only": True},
                 )
@@ -198,7 +197,7 @@ def poll_controllers(
                     time.monotonic() - cycle_start
                 ) >= cycle_timeout_seconds:
                     failed_controllers += 1
-                    msg = f"Polling timeout exceeded for controller {ctrl_name} ({net_id})"
+                    msg = f"Polling timeout exceeded for controller {ctrl_name}"
                     if throttler:
                         throttler.log_error(logger, f"{ctrl_key}_timeout", msg)
                     else:
@@ -251,9 +250,8 @@ def poll_controllers(
 
             ctrl_elapsed_ms = (time.monotonic() - ctrl_start) * 1000.0
             logger.info(
-                "PLC poll %s (%s): items=%d mode=%s elapsed=%.1fms",
+                "PLC poll %s: items=%d mode=%s elapsed=%.1fms",
                 ctrl_name,
-                net_id,
                 len(items),
                 "batch" if batch_results is not None else "single",
                 ctrl_elapsed_ms,
@@ -287,7 +285,7 @@ def write_reset_meter_values(controllers: List[Dict[str, Any]], port: int, value
             plc_obj.open()
             plc_obj.write_by_name("GVL.resetMeterValues", value, pyads.PLCTYPE_BOOL)
         except Exception as exc:
-            logger.error("Error writing GVL.resetMeterValues=%s to %s (%s): %s", value, ctrl_name, net_id, exc)
+            logger.error("Error writing GVL.resetMeterValues=%s to %s: %s", value, ctrl_name, exc)
         finally:
             if plc_obj is not None:
                 try:

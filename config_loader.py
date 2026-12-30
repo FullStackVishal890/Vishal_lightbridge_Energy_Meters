@@ -100,11 +100,6 @@ def load_and_validate_config(
             errors.append(f".env: placeholder value for {optional_secret}")
 
     raw_mqtt_broker = env_vals.get("MQTT_BROKER")
-    mqtt_broker_key = "MQTT_BROKER"
-    if _is_missing_or_placeholder(raw_mqtt_broker):
-        raw_mqtt_broker = env_vals.get("MQTT_BROKER_URL")
-        if not _is_missing_or_placeholder(raw_mqtt_broker):
-            mqtt_broker_key = "MQTT_BROKER_URL"
 
     mqtt_host = ""
     if _is_missing_or_placeholder(raw_mqtt_broker):
@@ -113,7 +108,7 @@ def load_and_validate_config(
         mqtt_host = str(raw_mqtt_broker).strip()
         if "://" in mqtt_host or "/" in mqtt_host or ":" in mqtt_host or any(ch.isspace() for ch in mqtt_host):
             errors.append(
-                f".env: {mqtt_broker_key} ({mqtt_host!r}) must be a hostname or IP only (no scheme, port, or path)"
+                ".env: MQTT_BROKER must be a hostname or IP only (no scheme, port, or path)"
             )
 
     raw_client_id = env_vals.get("MQTT_CLIENT_ID")
@@ -149,8 +144,6 @@ def load_and_validate_config(
     mqtt_use_tls = _parse_bool(env_vals.get("MQTT_USE_TLS"), default=(mqtt_port == 8883))
 
     raw_ca_cert = env_vals.get("MQTT_CA_CERT")
-    if _is_missing_or_placeholder(raw_ca_cert):
-        raw_ca_cert = env_vals.get("MQTT_CA_CERTS")
     mqtt_ca_cert: Optional[str] = None
     if raw_ca_cert is not None and str(raw_ca_cert).strip() not in _PLACEHOLDER_VALUES:
         mqtt_ca_cert = _resolve_path(str(raw_ca_cert).strip())
@@ -273,8 +266,8 @@ def load_and_validate_config(
                 errors.append(f".env: missing or placeholder value for {env_var} (controller {ctrl_name})")
             elif not is_valid_ams_net_id(str(raw_net_id)):
                 errors.append(
-                    f".env: {env_var} ({raw_net_id!r}) for controller {ctrl_name} must be a valid AMS Net ID "
-                    "(six numbers 0-255 separated by dots, e.g. 192.168.20.55.1.1)"
+                    f".env: {env_var} for controller {ctrl_name} must be a valid AMS Net ID "
+                    "(six numbers 0-255 separated by dots, e.g. 192.0.2.10.1.1)"
                 )
             else:
                 controllers_net_ids[ctrl_name] = str(raw_net_id).strip()
@@ -311,7 +304,6 @@ def load_and_validate_config(
         },
         "mqtt": {
             "host": mqtt_host,
-            "server_url": mqtt_host,
             "port": mqtt_port,
             "user": str(env_vals.get("MQTT_USERNAME") or "").strip(),
             "pass": str(env_vals.get("MQTT_PASSWORD") or "").strip(),

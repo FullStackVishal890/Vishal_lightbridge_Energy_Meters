@@ -67,12 +67,9 @@ def run() -> int:
             extra={"terminal": True},
         )
         logger.info(
-            "Config loaded | mysql=%s:%s/%s table=%s | mqtt=%s:%s (tls=%s) | sqlite=%s | reset_meter_values=%s",
-            cfg["mysql"]["host"],
-            cfg["mysql"]["port"],
+            "Config loaded | mysql_db=%s table=%s | mqtt_port=%s (tls=%s) | sqlite=%s | reset_meter_values=%s",
             cfg["mysql"]["database"],
             cfg["mysql"]["table"],
-            cfg["mqtt"]["host"],
             cfg["mqtt"]["port"],
             cfg["mqtt"]["use_tls"],
             cfg["sqlite"]["path"],

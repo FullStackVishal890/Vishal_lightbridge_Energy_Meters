@@ -195,7 +195,7 @@ def connect(
 
     with _client_lock:
         _throttler = throttler
-        broker_host = _normalize_broker_host(cfg.get("host") or cfg.get("server_url", ""))
+        broker_host = _normalize_broker_host(cfg.get("host", ""))
         port = int(cfg["port"])
         _configured_host = broker_host
         _configured_port = port

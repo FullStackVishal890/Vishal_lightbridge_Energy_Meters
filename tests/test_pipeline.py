@@ -294,7 +294,7 @@ def test_unreachable_meter_does_not_block_healthy_controller():
         },
         {
             "controller_name": "HEALTHY-CTRL",
-            "controller_net_id": "192.168.20.55.1.1",
+            "controller_net_id": "192.0.2.11.1.1",
             "items": [
                 {
                     "id": "em_ok",
@@ -359,7 +359,7 @@ def test_unreachable_single_meter_does_not_stop_other_meters_on_same_controller(
     controllers = [
         {
             "controller_name": "SHARED-CTRL",
-            "controller_net_id": "192.168.20.55.1.1",
+            "controller_net_id": "192.0.2.10.1.1",
             "items": [
                 {
                     "id": "em_bad_meter",
@@ -425,24 +425,20 @@ def test_sqlite_nan_records_actual_constraint_reason(tmp_path):
 
 def test_gvl_loads_exact_controller_net_ids_without_hardcoding():
     import gvl
+    expected = load_and_validate_config()["plc"]["controllers"]
     controllers = {c["controller_name"]: c["controller_net_id"] for c in gvl.parameter_list[0]["controllers"]}
-    assert controllers == {
-        "ELECTRIC-PANEL-ROOM-CX": "192.168.20.55.1.1",
-        "DOMESTIC-FLUSHING-CX": "192.168.20.60.1.1",
-        "FIRE-PUMPS-CX": "192.168.20.56.1.1",
-        "UB-JET-FAN": "192.168.20.62.1.1",
-    }
+    assert controllers == expected
 
 
 @pytest.mark.parametrize(
     "bad_net_id",
     [
         "CHANGE_ME",
-        "192.168.20.55",          # only 4 octets
-        "192.168.20.55.1",        # only 5 octets
-        "192.168.20.55.1.1.1",    # 7 octets
-        "192.168.20.999.1.1",     # octet > 255
-        "192.168.20.abc.1.1",     # non-numeric
+        "192.0.2.10",             # only 4 octets
+        "192.0.2.10.1",           # only 5 octets
+        "192.0.2.10.1.1.1",       # 7 octets
+        "192.0.2.999.1.1",        # octet > 255
+        "192.0.2.abc.1.1",        # non-numeric
     ],
 )
 def test_invalid_ams_net_id_raises_clear_error(tmp_path, bad_net_id):
@@ -457,14 +453,14 @@ def test_invalid_ams_net_id_raises_clear_error(tmp_path, bad_net_id):
                 "MYSQL_USER=user",
                 "MYSQL_PASSWORD=pass",
                 "MYSQL_DATABASE=db",
-                "MQTT_BROKER_URL=localhost",
+                "MQTT_BROKER=localhost",
                 "MQTT_PORT=1883",
                 "MQTT_USERNAME=u",
                 "MQTT_PASSWORD=p",
                 f"PLC_NET_ID_ELECTRIC_PANEL_ROOM={bad_net_id}",
-                "PLC_NET_ID_DOMESTIC_FLUSHING=192.168.20.60.1.1",
-                "PLC_NET_ID_FIRE_PUMPS=192.168.20.56.1.1",
-                "PLC_NET_ID_UB_JET_FAN=192.168.20.62.1.1",
+                "PLC_NET_ID_DOMESTIC_FLUSHING=192.0.2.11.1.1",
+                "PLC_NET_ID_FIRE_PUMPS=192.0.2.12.1.1",
+                "PLC_NET_ID_UB_JET_FAN=192.0.2.13.1.1",
             ]
         ),
         encoding="utf-8",
@@ -532,7 +528,7 @@ def _write_valid_env_and_cfg(tmp_path, timezone_value="Asia/Kolkata"):
                 "MYSQL_USER=user",
                 "MYSQL_PASSWORD=pass",
                 "MYSQL_DATABASE=db",
-                "MQTT_BROKER_URL=localhost",
+                "MQTT_BROKER=localhost",
                 "MQTT_PORT=1883",
                 "MQTT_USERNAME=user",
                 "MQTT_PASSWORD=pass",

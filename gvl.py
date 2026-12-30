@@ -6,13 +6,7 @@ import os
 import os
 from config_loader import ConfigError, load_and_validate_config
 
-client_id = 15
-location_id=7
-zone_id=11
-zone_name=''
-
 controller_port = 851 # use 801 for tc2, use 851 for tc3
-plc_val_prefix = '.' # use . for tc2, use .GVL for tc3
 
 
 sendMqttData = False
@@ -2779,18 +2773,6 @@ parameter_list = [
     }
         ]
 
-
-
-pyads_datatype_map = {
-    'REAL' : pyads.PLCTYPE_REAL,
-    'BOOL' : pyads.PLCTYPE_BOOL
-}
-
-previous_temperature_reading = 0
-temperature_difference_trigger = 0.005
-fan_trigger_temperature = 30
-fan_mode = 0 #0- auto,1-manual
-fan_status=0
 
 
 def apply_controller_net_ids(net_ids_by_name: dict) -> None:

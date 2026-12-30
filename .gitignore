@@ -15,9 +15,11 @@ session.session
 *.sqlite3
 data/
 
-# Logs
+# Logs and backups
 *.log
 logs/
+backups/
+*.bak
 
 # Python caches
 __pycache__/
