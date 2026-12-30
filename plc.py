@@ -1,7 +1,8 @@
-"""PLC (Beckhoff TwinCAT ADS) read-only polling and legacy helpers."""
+"""PLC (Beckhoff TwinCAT ADS) read-only polling with ADS batch reads and bounded timeouts."""
 
 from datetime import datetime
 import logging
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -13,13 +14,18 @@ from logger_setup import ErrorThrottler
 
 logger = logging.getLogger(__name__)
 
-plc_in = ""
-plc_out = ""
+
+def _is_valid_numeric(val: Any) -> bool:
+    """Return True only if val is a finite int/float (rejects bool, None, and ADS error strings)."""
+    if val is None or isinstance(val, bool):
+        return False
+    if not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(float(val))
 
 
-def check_controller_availability(timeout_seconds: float = 10.0) -> bool:
+def check_controller_availability(timeout_seconds: float = 2.0) -> bool:
     """Probe controllers once with a bounded timeout (non-blocking startup check)."""
-    global plc_in, plc_out
     controllers = gvl.parameter_list[0]["controllers"]
     connected = 0
     unavailable = []
@@ -34,8 +40,6 @@ def check_controller_availability(timeout_seconds: float = 10.0) -> bool:
             conn.open()
             available = conn.read_by_name("GVL.controller_available", pyads.PLCTYPE_BOOL)
             logger.info("Controller %s (%s) available=%s", name, net_id, available, extra={"file_only": True})
-            plc_in = conn
-            plc_out = conn
             connected += 1
         except Exception as exc:
             logger.warning("Controller %s (%s) unavailable at startup: %s", name, net_id, exc, extra={"file_only": True})
@@ -66,23 +70,73 @@ def check_controller_availability(timeout_seconds: float = 10.0) -> bool:
     return not unavailable
 
 
+def _read_controller_batch(
+    plc_obj: Any,
+    items: List[Dict[str, Any]],
+    ads_batch_size: int,
+    ctrl_start: float,
+    poll_timeout_seconds: float,
+) -> Optional[Dict[str, Any]]:
+    """Attempt ADS sum-read via read_list_by_name in bounded chunks.
+
+    Returns dict of full_var_name -> value/error_str, or None if batch read is unsupported/failed.
+    """
+    if not hasattr(plc_obj, "read_list_by_name"):
+        return None
+
+    all_vars: List[str] = []
+    for item in items:
+        for param in item.get("parameters", []):
+            all_vars.append(f"GVL.{param['PLCVariableName']}")
+
+    if not all_vars:
+        return {}
+
+    results: Dict[str, Any] = {}
+    chunk_size = max(1, min(int(ads_batch_size), 500))
+    for i in range(0, len(all_vars), chunk_size):
+        if (time.monotonic() - ctrl_start) >= poll_timeout_seconds:
+            raise TimeoutError(f"Controller poll timeout ({poll_timeout_seconds}s) exceeded during batch read")
+        chunk = all_vars[i : i + chunk_size]
+        chunk_res = plc_obj.read_list_by_name(chunk, ads_sub_commands=chunk_size)
+        if not isinstance(chunk_res, dict):
+            return None
+        results.update(chunk_res)
+    return results
+
+
 def poll_controllers(
     controllers: List[Dict[str, Any]],
     port: int,
     poll_timeout_seconds: float,
     throttler: Optional[ErrorThrottler] = None,
     timezone_name: str = "Asia/Kolkata",
+    read_timeout_seconds: float = 2.0,
+    cycle_timeout_seconds: float = 30.0,
+    ads_batch_size: int = 100,
+    cycle_dt: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
-    """Read all meters from all controllers with per-controller timeout and error isolation.
+    """Read all meters from all controllers using ADS batch reads with per-read/controller/cycle timeouts.
 
     Returns (db_readings, mqtt_items, failed_controller_count).
     """
     db_readings: List[Dict[str, Any]] = []
     mqtt_items: List[Dict[str, Any]] = []
     failed_controllers = 0
-    cycle_dt = datetime.now(ZoneInfo(timezone_name)).strftime("%Y-%m-%d %H:%M:%S")
+    if cycle_dt is None:
+        cycle_dt = datetime.now(ZoneInfo(timezone_name)).strftime("%Y-%m-%d %H:%M:%S")
+    cycle_start = time.monotonic()
 
     for controller in controllers:
+        if (time.monotonic() - cycle_start) >= cycle_timeout_seconds:
+            failed_controllers += 1
+            msg = f"PLC cycle timeout ({cycle_timeout_seconds}s) exceeded before polling {controller.get('controller_name', '')}"
+            if throttler:
+                throttler.log_error(logger, "plc_cycle_timeout", msg)
+            else:
+                logger.error(msg)
+            break
+
         net_id = controller["controller_net_id"]
         ctrl_name = controller.get("controller_name", net_id)
         ctrl_key = f"plc_ctrl_{net_id}"
@@ -92,7 +146,7 @@ def poll_controllers(
         try:
             plc_obj = pyads.Connection(net_id, port)
             if hasattr(plc_obj, "set_timeout"):
-                plc_obj.set_timeout(int(poll_timeout_seconds * 1000))
+                plc_obj.set_timeout(int(read_timeout_seconds * 1000))
             plc_obj.open()
             if throttler:
                 throttler.clear(logger, ctrl_key, f"PLC controller {ctrl_name} ({net_id}) reconnected")
@@ -110,11 +164,41 @@ def poll_controllers(
                     pass
             continue
 
+        items = controller.get("items", [])
         try:
-            for item in controller.get("items", []):
-                if (time.monotonic() - ctrl_start) >= poll_timeout_seconds:
+            batch_results: Optional[Dict[str, Any]] = None
+            try:
+                batch_results = _read_controller_batch(
+                    plc_obj,
+                    items,
+                    ads_batch_size=ads_batch_size,
+                    ctrl_start=ctrl_start,
+                    poll_timeout_seconds=poll_timeout_seconds,
+                )
+            except TimeoutError as exc:
+                failed_controllers += 1
+                msg = f"Polling timeout ({poll_timeout_seconds}s) exceeded for controller {ctrl_name} ({net_id}): {exc}"
+                if throttler:
+                    throttler.log_error(logger, f"{ctrl_key}_timeout", msg)
+                else:
+                    logger.error(msg)
+                continue
+            except Exception as exc:
+                logger.warning(
+                    "ADS batch read failed on %s (%s), falling back to per-variable reads: %s",
+                    ctrl_name,
+                    net_id,
+                    exc,
+                    extra={"file_only": True},
+                )
+                batch_results = None
+
+            for item in items:
+                if (time.monotonic() - ctrl_start) >= poll_timeout_seconds or (
+                    time.monotonic() - cycle_start
+                ) >= cycle_timeout_seconds:
                     failed_controllers += 1
-                    msg = f"Polling timeout ({poll_timeout_seconds}s) exceeded for controller {ctrl_name} ({net_id})"
+                    msg = f"Polling timeout exceeded for controller {ctrl_name} ({net_id})"
                     if throttler:
                         throttler.log_error(logger, f"{ctrl_key}_timeout", msg)
                     else:
@@ -137,15 +221,25 @@ def poll_controllers(
 
                 for param in item.get("parameters", []):
                     var_name = param["PLCVariableName"]
+                    full_name = f"GVL.{var_name}"
                     try:
-                        val = plc_obj.read_by_name(f"GVL.{var_name}", param["PLCVariableDataType"])
+                        if batch_results is not None:
+                            if full_name not in batch_results:
+                                raise ValueError(f"Missing {full_name} in ADS batch response")
+                            val = batch_results[full_name]
+                        else:
+                            val = plc_obj.read_by_name(full_name, param["PLCVariableDataType"])
+
+                        if not _is_valid_numeric(val):
+                            raise ValueError(f"Invalid/error value returned: {val!r}")
+
                         mqtt_item_data["parameters"][param["MQTTVariableName"]] = val
                         if param.get("dbWrite") and "columnName" in param:
                             row_data[param["columnName"]] = val
                     except Exception as exc:
                         meter_ok = False
                         err_key = f"plc_var_{net_id}_{meter_id}_{var_name}"
-                        msg = f"Error reading {ctrl_name}/{meter_id} GVL.{var_name}: {exc}"
+                        msg = f"Error reading {ctrl_name}/{meter_id} {full_name}: {exc}"
                         if throttler:
                             throttler.log_error(logger, err_key, msg)
                         else:
@@ -154,12 +248,31 @@ def poll_controllers(
                 mqtt_items.append(mqtt_item_data)
                 if meter_ok:
                     db_readings.append(row_data)
+
+            ctrl_elapsed_ms = (time.monotonic() - ctrl_start) * 1000.0
+            logger.info(
+                "PLC poll %s (%s): items=%d mode=%s elapsed=%.1fms",
+                ctrl_name,
+                net_id,
+                len(items),
+                "batch" if batch_results is not None else "single",
+                ctrl_elapsed_ms,
+                extra={"file_only": True},
+            )
         finally:
             try:
                 plc_obj.close()
             except Exception:
                 pass
 
+    cycle_elapsed_ms = (time.monotonic() - cycle_start) * 1000.0
+    logger.info(
+        "PLC cycle complete: readings=%d failed_controllers=%d elapsed=%.1fms",
+        len(db_readings),
+        failed_controllers,
+        cycle_elapsed_ms,
+        extra={"file_only": True},
+    )
     return db_readings, mqtt_items, failed_controllers
 
 
@@ -181,27 +294,3 @@ def write_reset_meter_values(controllers: List[Dict[str, Any]], port: int, value
                     plc_obj.close()
                 except Exception:
                     pass
-
-
-# Legacy lighting functions retained in file per user preference (not called by app)
-def setLightingAuto(x):
-    try:
-        plc_out.write_by_name("GVL.lightingOctopusAuto", x, pyads.PLCTYPE_BOOL)
-    except Exception as exc:
-        logger.error("setLightingAuto failed: %s", exc)
-
-
-def startLightGroup(num):
-    try:
-        plc_out.write_by_name("GVL.light_group_" + str(num) + "_command", False, pyads.PLCTYPE_BOOL)
-        logger.info("starting Light group %s", num)
-    except Exception as exc:
-        logger.error("startLightGroup failed: %s", exc)
-
-
-def stopLightGroup(num):
-    try:
-        plc_out.write_by_name("GVL.light_group_" + str(num) + "_command", True, pyads.PLCTYPE_BOOL)
-        logger.info("stopping Light Group %s", num)
-    except Exception as exc:
-        logger.error("stopLightGroup failed: %s", exc)

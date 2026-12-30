@@ -1,70 +1,140 @@
-"""MQTT client wrapper with TLS support, non-blocking connect, and clean shutdown."""
+"""Non-blocking MQTT client wrapper with TLS, bounded queue, and rate-limited logging."""
 
+from collections import deque
 import logging
 import os
+import socket
 import ssl
+import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Deque, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 import paho.mqtt.client as mqtt
 
 import gvl
-import plc  # noqa: F401 (kept for compatibility)
 from logger_setup import ErrorThrottler
 
 logger = logging.getLogger(__name__)
 
-_ASK_TOPIC = "lightbridgeElectricMeters-ask"
-_MAX_RETRY_SECONDS = 300.0
+_DEFAULT_ASK_TOPIC = "lightbridgeElectricMeters-ask"
+_MAX_RETRY_SECONDS = 300
+_MAX_QUEUE_SIZE = 20
+
 _connected = False
 _loop_started = False
 _tls_configured = False
-_last_attempt = 0.0
-_consecutive_failures = 0
+_configured_host = ""
+_configured_port = 0
+_ask_topic = _DEFAULT_ASK_TOPIC
+_throttler: Optional[ErrorThrottler] = None
+_client_lock = threading.Lock()
+_publish_queue: Deque[Tuple[str, str]] = deque(maxlen=_MAX_QUEUE_SIZE)
+_queue_lock = threading.Lock()
 
 
-def _create_client() -> mqtt.Client:
-    client_id = f"lightbridge_em_{os.getpid()}_{int(time.time())}"
-    if hasattr(mqtt, "CallbackAPIVersion"):
-        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, client_id=client_id)
-    else:
-        client = mqtt.Client(client_id=client_id)
-    if hasattr(client, "reconnect_delay_set"):
-        client.reconnect_delay_set(min_delay=1, max_delay=int(_MAX_RETRY_SECONDS))
-    return client
+def _normalize_broker_host(server_url: str) -> str:
+    """Extract hostname from server_url if a scheme or port was provided."""
+    raw = str(server_url).strip()
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.hostname:
+            return parsed.hostname
+    return raw.split("/")[0].split(":")[0].strip()
+
+
+def _diagnose_connection_failure(host: str, port: int) -> str:
+    """Best-effort failure reason for background logging (never called on acquisition thread)."""
+    if not host:
+        return "missing broker host"
+    try:
+        socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return f"DNS resolution failed (gaierror: {exc})"
+    except OSError as exc:
+        return f"address lookup failed ({exc})"
+    return "broker unreachable or connection refused"
+
+
+def _flush_queue() -> None:
+    """Publish queued messages when connected without blocking."""
+    while True:
+        with _queue_lock:
+            if not _publish_queue or not _connected:
+                return
+            topic, message = _publish_queue.popleft()
+        try:
+            info = mqttc.publish(topic, message)
+            if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                logger.warning("MQTT queued publish to %s failed with rc=%s", topic, info.rc)
+        except Exception as exc:
+            logger.warning("MQTT queued publish exception on %s: %s", topic, exc)
 
 
 def handle_message(topic: str, payload: str) -> None:
-    if topic == _ASK_TOPIC:
+    if topic == _ask_topic:
         logger.info("Received MQTT data request on %s", topic, extra={"file_only": True})
         if payload == "send-data":
             gvl.sendMqttData = True
 
 
-def on_connect(client, userdata, flags, rc) -> None:
-    global _connected, _consecutive_failures
+def _extract_rc(reason_code: Any) -> int:
+    if hasattr(reason_code, "value"):
+        return int(reason_code.value)
+    try:
+        return int(reason_code)
+    except (TypeError, ValueError):
+        return 1
+
+
+def on_connect(client, userdata, flags, reason_code, properties=None) -> None:
+    global _connected
+    rc = _extract_rc(reason_code)
     if rc == 0:
+        was_connected = _connected
         _connected = True
-        _consecutive_failures = 0
-        logger.info("Connected to MQTT broker (rc=0); subscribing to %s", _ASK_TOPIC, extra={"file_only": True})
-        client.subscribe(_ASK_TOPIC, 0)
+        if _throttler:
+            _throttler.clear(
+                logger,
+                "mqtt_connect",
+                f"Connected to MQTT broker {_configured_host}:{_configured_port}",
+            )
+        if not was_connected:
+            logger.info(
+                "Connected to MQTT broker %s:%s (subscribing to %s)",
+                _configured_host,
+                _configured_port,
+                _ask_topic,
+                extra={"terminal": True},
+            )
+        client.subscribe(_ask_topic, 0)
+        _flush_queue()
     else:
         _connected = False
-        _consecutive_failures += 1
-        logger.error("MQTT connection refused with rc=%s", rc)
+        msg = f"MQTT connection failed to {_configured_host}:{_configured_port} (rc={rc})"
+        if _throttler:
+            _throttler.log_error(logger, "mqtt_connect", msg)
+        else:
+            logger.error(msg)
 
 
-def on_disconnect(client, userdata, rc) -> None:
+def on_disconnect(client, userdata, *args) -> None:
     global _connected
     _connected = False
+    # VERSION2: (flags, reason_code, properties); VERSION1: (rc,)
+    reason_code = args[1] if len(args) >= 2 else (args[0] if args else 0)
+    rc = _extract_rc(reason_code)
     if rc != 0:
-        logger.warning("Unexpected MQTT disconnection (rc=%s); will retry", rc)
+        msg = f"MQTT disconnected from {_configured_host}:{_configured_port} (rc={rc}); reconnecting in background"
+        if _throttler:
+            _throttler.log_error(logger, "mqtt_disconnect", msg, level=logging.WARNING)
+        else:
+            logger.warning(msg)
     else:
         logger.info("MQTT client disconnected cleanly", extra={"file_only": True})
 
 
-def on_message(client, obj, msg) -> None:
+def on_message(client, userdata, msg) -> None:
     try:
         payload = msg.payload.decode("utf-8")
         logger.debug("MQTT message on %s (qos=%s)", msg.topic, msg.qos)
@@ -73,99 +143,101 @@ def on_message(client, obj, msg) -> None:
         logger.error("Error handling MQTT message on %s: %s", msg.topic, exc)
 
 
-def on_publish(client, obj, mid) -> None:
+def on_publish(client, userdata, mid, reason_code=None, properties=None) -> None:
     logger.debug("MQTT message published (mid=%s)", mid)
 
 
-def on_subscribe(client, obj, mid, granted_qos) -> None:
-    logger.info("MQTT subscribed (mid=%s, qos=%s)", mid, granted_qos, extra={"file_only": True})
+def on_subscribe(client, userdata, mid, granted_qos, properties=None) -> None:
+    logger.info("MQTT subscribed (mid=%s)", mid, extra={"file_only": True})
+
+
+def on_log(client, userdata, level, buf) -> None:
+    """Rate-limit background connection errors from paho's network thread."""
+    if "Connection failed" in str(buf) or level == mqtt.MQTT_LOG_ERR:
+        reason = _diagnose_connection_failure(_configured_host, _configured_port)
+        msg = f"MQTT connection failed to {_configured_host}:{_configured_port}: {reason}"
+        if _throttler:
+            _throttler.log_error(logger, "mqtt_connect", msg)
+        else:
+            logger.error(msg)
+
+
+def _create_client(client_id: Optional[str] = None) -> mqtt.Client:
+    cid = (client_id or "").strip() or f"lightbridge_em_{os.getpid()}_{int(time.time())}"
+    if hasattr(mqtt, "CallbackAPIVersion"):
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=cid)
+    else:
+        client = mqtt.Client(client_id=cid)
+    if hasattr(client, "reconnect_delay_set"):
+        client.reconnect_delay_set(min_delay=1, max_delay=_MAX_RETRY_SECONDS)
+    client.on_message = on_message
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.on_publish = on_publish
+    client.on_subscribe = on_subscribe
+    client.on_log = on_log
+    return client
 
 
 mqttc = _create_client()
-mqttc.on_message = on_message
-mqttc.on_connect = on_connect
-mqttc.on_disconnect = on_disconnect
-mqttc.on_publish = on_publish
-mqttc.on_subscribe = on_subscribe
-
-def _normalize_broker_host(server_url: str) -> str:
-    """Extract hostname from server_url if a scheme (e.g. mqtts://) was provided."""
-    raw = str(server_url).strip()
-    if "://" in raw:
-        parsed = urlparse(raw)
-        if parsed.hostname:
-            return parsed.hostname
-    return raw.split("/")[0].split(":")[0].strip()
-
-def _normalize_broker_host(server_url: str) -> str:
-    """Extract hostname from server_url if a scheme (e.g. mqtts://) was provided."""
-    raw = str(server_url).strip()
-    if "://" in raw:
-        parsed = urlparse(raw)
-        if parsed.hostname:
-            return parsed.hostname
-    return raw.split("/")[0].split(":")[0].strip()
 
 
 def connect(
     mqtt_cfg: Optional[Dict[str, Any]] = None,
     throttler: Optional[ErrorThrottler] = None,
 ) -> bool:
-    """Attempt a non-blocking MQTT connection. Returns True if connect() succeeded."""
-    global _loop_started, _last_attempt, _tls_configured, _consecutive_failures
+    """Start non-blocking background MQTT connection (connect_async + loop_start)."""
+    global mqttc, _loop_started, _tls_configured, _configured_host, _configured_port, _ask_topic, _throttler
     cfg = mqtt_cfg or gvl.mqtt_broker_details
     if not cfg:
         logger.error("MQTT configuration is not loaded")
         return False
 
-    _last_attempt = time.monotonic()
-    try:
-        # Credentials and TLS MUST be configured before connect()
-        if cfg.get("user"):
-            mqttc.username_pw_set(cfg["user"], cfg.get("pass", ""))
-        if cfg.get("use_tls") and not _tls_configured:
-            mqttc.tls_set(tls_version=ssl.PROTOCOL_TLSv1_2)
-            _tls_configured = True
+    with _client_lock:
+        _throttler = throttler
+        broker_host = _normalize_broker_host(cfg.get("host") or cfg.get("server_url", ""))
+        port = int(cfg["port"])
+        _configured_host = broker_host
+        _configured_port = port
+        _ask_topic = str(cfg.get("ask_topic") or _DEFAULT_ASK_TOPIC).strip()
 
-        broker_host = _normalize_broker_host(cfg["server_url"])
-        logger.info(
-            "Connecting to MQTT broker %s:%s (tls=%s)",
-            broker_host,
-            cfg["port"],
-            bool(cfg.get("use_tls")),
-            extra={"file_only": True},
-        )
-        mqttc.connect(broker_host, int(cfg["port"]), keepalive=60)
-        if not _loop_started:
-            mqttc.loop_start()
-            _loop_started = True
-        _consecutive_failures = 0
-        if throttler:
-            throttler.clear(logger, "mqtt_connect", "MQTT broker connection restored")
-        return True
-    except Exception as exc:
-        _consecutive_failures += 1
-        logger.exception(
-            "Unable to connect to MQTT broker %s:%s: %s",
-            cfg.get("server_url"),
-            cfg.get("port"),
-            exc,
-            extra={"file_only": True},
-        )
-        msg = f"MQTT connection failed ({type(exc).__name__})"
-        if throttler:
-            throttler.log_error(logger, "mqtt_connect", msg)
-        else:
-            logger.error(msg)
-        return False
+        desired_cid = str(cfg.get("client_id") or "").strip()
+        if desired_cid and getattr(mqttc, "_client_id", b"").decode("utf-8", errors="ignore") != desired_cid:
+            if _loop_started:
+                try:
+                    mqttc.loop_stop()
+                except Exception:
+                    pass
+                _loop_started = False
+            _tls_configured = False
+            mqttc = _create_client(desired_cid)
 
+        try:
+            if cfg.get("user"):
+                mqttc.username_pw_set(cfg["user"], cfg.get("pass", ""))
+            if cfg.get("use_tls") and not _tls_configured:
+                mqttc.tls_set(tls_version=ssl.PROTOCOL_TLSv1_2)
+                _tls_configured = True
 
-def _current_retry_delay(base_retry_seconds: float) -> float:
-    """Return exponential backoff delay capped at _MAX_RETRY_SECONDS."""
-    if _consecutive_failures <= 1:
-        return float(base_retry_seconds)
-    exponent = min(_consecutive_failures - 1, 5)
-    return min(float(base_retry_seconds) * (2 ** exponent), max(float(base_retry_seconds), _MAX_RETRY_SECONDS))
+            logger.info(
+                "Starting background MQTT client for %s:%s (tls=%s)",
+                broker_host,
+                port,
+                bool(cfg.get("use_tls")),
+                extra={"file_only": True},
+            )
+            mqttc.connect_async(broker_host, port, keepalive=60)
+            if not _loop_started:
+                mqttc.loop_start()
+                _loop_started = True
+            return True
+        except Exception as exc:
+            msg = f"MQTT setup failed for {broker_host}:{port} ({type(exc).__name__}: {exc})"
+            if throttler:
+                throttler.log_error(logger, "mqtt_connect", msg)
+            else:
+                logger.error(msg)
+            return False
 
 
 def ensure_connected(
@@ -173,13 +245,10 @@ def ensure_connected(
     retry_seconds: float,
     throttler: Optional[ErrorThrottler] = None,
 ) -> bool:
-    """Retry MQTT connection if disconnected and backoff interval has elapsed."""
-    if _connected:
-        return True
-    delay = _current_retry_delay(retry_seconds)
-    if (time.monotonic() - _last_attempt) >= delay:
+    """Non-blocking status check; paho loop_start handles reconnects in background."""
+    if not _loop_started:
         return connect(mqtt_cfg, throttler=throttler)
-    return False
+    return _connected
 
 
 def subscribe(topic: str) -> None:
@@ -190,29 +259,48 @@ def subscribe(topic: str) -> None:
 
 
 def publish(topic: str, message: str) -> bool:
-    """Publish a message to MQTT safely without crashing on disconnect."""
+    """Queue or publish a message without ever waiting for the broker."""
     if not _connected:
-        logger.warning("Skipping MQTT publish to %s: broker not connected", topic)
+        with _queue_lock:
+            dropped = len(_publish_queue) == _publish_queue.maxlen
+            _publish_queue.append((topic, message))
+        msg = f"MQTT broker {_configured_host}:{_configured_port} not connected; queued publish (queue_size={len(_publish_queue)})"
+        if dropped:
+            msg += " [oldest dropped]"
+        if _throttler:
+            _throttler.log_error(logger, "mqtt_publish_offline", msg, level=logging.WARNING)
+        else:
+            logger.warning(msg)
         return False
+
     try:
+        _flush_queue()
         info = mqttc.publish(topic, message)
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
-            logger.error("MQTT publish to %s failed with rc=%s", topic, info.rc)
+            logger.warning("MQTT publish to %s failed with rc=%s", topic, info.rc)
             return False
         return True
     except Exception as exc:
-        logger.error("MQTT publish exception on %s: %s", topic, exc)
+        logger.warning("MQTT publish exception on %s: %s", topic, exc)
         return False
+
+
+def is_connected() -> bool:
+    return _connected
 
 
 def disconnect() -> None:
     """Stop the MQTT network loop and disconnect cleanly."""
     global _loop_started, _connected
-    try:
-        if _loop_started:
-            mqttc.loop_stop()
-            _loop_started = False
-        mqttc.disconnect()
+    with _client_lock:
+        try:
+            mqttc.disconnect()
+        except Exception:
+            pass
+        try:
+            if _loop_started:
+                mqttc.loop_stop()
+                _loop_started = False
+        except Exception as exc:
+            logger.warning("Error during MQTT disconnect: %s", exc)
         _connected = False
-    except Exception as exc:
-        logger.warning("Error during MQTT disconnect: %s", exc)

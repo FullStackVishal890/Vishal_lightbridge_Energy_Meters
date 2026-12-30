@@ -9,6 +9,63 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+class SingleInstanceError(RuntimeError):
+    """Raised when another instance already holds the SQLite database lock."""
+
+
+class SingleInstanceLock:
+    """Cross-process non-blocking file lock to prevent two instances sharing one SQLite DB."""
+
+    def __init__(self, db_path: str):
+        self.lock_path = f"{db_path}.lock"
+        self._fp = None
+
+    def acquire(self) -> None:
+        parent = os.path.dirname(self.lock_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fp = open(self.lock_path, "a+", encoding="utf-8")
+        try:
+            if os.name == "nt":
+                fp.seek(0)
+                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fp.seek(0)
+            fp.truncate()
+            fp.write(str(os.getpid()))
+            fp.flush()
+            self._fp = fp
+        except OSError as exc:
+            fp.close()
+            raise SingleInstanceError(
+                f"Another instance is already running (lock held on {self.lock_path})"
+            ) from exc
+
+    def release(self) -> None:
+        if self._fp is None:
+            return
+        try:
+            if os.name == "nt":
+                self._fp.seek(0)
+                msvcrt.locking(self._fp.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(self._fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                self._fp.close()
+            except OSError:
+                pass
+            self._fp = None
+
 
 FLOAT_FIELDS = (
     "total_watts",

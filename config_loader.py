@@ -88,7 +88,6 @@ def load_and_validate_config(
         "MYSQL_USER",
         "MYSQL_PASSWORD",
         "MYSQL_DATABASE",
-        "MQTT_BROKER_URL",
         "MQTT_PORT",
         "MQTT_USERNAME",
         "MQTT_PASSWORD",
@@ -96,6 +95,35 @@ def load_and_validate_config(
     for key in required_env:
         if _is_missing_or_placeholder(env_vals.get(key)):
             errors.append(f".env: missing or placeholder value for {key}")
+
+    raw_mqtt_broker = env_vals.get("MQTT_BROKER")
+    mqtt_broker_key = "MQTT_BROKER"
+    if _is_missing_or_placeholder(raw_mqtt_broker):
+        raw_mqtt_broker = env_vals.get("MQTT_BROKER_URL")
+        if not _is_missing_or_placeholder(raw_mqtt_broker):
+            mqtt_broker_key = "MQTT_BROKER_URL"
+
+    mqtt_host = ""
+    if _is_missing_or_placeholder(raw_mqtt_broker):
+        errors.append(".env: missing or placeholder value for MQTT_BROKER")
+    else:
+        mqtt_host = str(raw_mqtt_broker).strip()
+        if "://" in mqtt_host or "/" in mqtt_host or ":" in mqtt_host or any(ch.isspace() for ch in mqtt_host):
+            errors.append(
+                f".env: {mqtt_broker_key} ({mqtt_host!r}) must be a hostname or IP only (no scheme, port, or path)"
+            )
+
+    raw_client_id = env_vals.get("MQTT_CLIENT_ID")
+    if raw_client_id is not None and str(raw_client_id).strip() in (_PLACEHOLDER_VALUES - {""}):
+        errors.append(".env: placeholder value for MQTT_CLIENT_ID (set a client ID or leave blank for auto)")
+    mqtt_client_id = str(raw_client_id).strip() if raw_client_id is not None else ""
+
+    mqtt_topic = str(env_vals.get("MQTT_TOPIC") or "lightbridgeElectricMeters").strip()
+    mqtt_ask_topic = str(env_vals.get("MQTT_ASK_TOPIC") or "lightbridgeElectricMeters-ask").strip()
+    if not mqtt_topic or mqtt_topic in _PLACEHOLDER_VALUES:
+        errors.append(".env: invalid MQTT_TOPIC")
+    if not mqtt_ask_topic or mqtt_ask_topic in _PLACEHOLDER_VALUES:
+        errors.append(".env: invalid MQTT_ASK_TOPIC")
 
     mysql_port = 3306
     if not _is_missing_or_placeholder(env_vals.get("MYSQL_PORT")):
@@ -142,6 +170,15 @@ def load_and_validate_config(
     connect_timeout = mysql_cfg.get("connect_timeout_seconds", 10)
     if not isinstance(connect_timeout, (int, float)) or connect_timeout <= 0:
         errors.append("config.json: mysql.connect_timeout_seconds must be > 0")
+    read_timeout = mysql_cfg.get("read_timeout_seconds", 15)
+    if not isinstance(read_timeout, (int, float)) or read_timeout <= 0:
+        errors.append("config.json: mysql.read_timeout_seconds must be > 0")
+    write_timeout = mysql_cfg.get("write_timeout_seconds", 15)
+    if not isinstance(write_timeout, (int, float)) or write_timeout <= 0:
+        errors.append("config.json: mysql.write_timeout_seconds must be > 0")
+    pool_size = mysql_cfg.get("pool_size", 3)
+    if not isinstance(pool_size, int) or pool_size < 1 or pool_size > 10:
+        errors.append("config.json: mysql.pool_size must be an integer between 1 and 10")
 
     # Validate sqlite section
     sqlite_path = raw_cfg["sqlite"].get("path", "")
@@ -161,6 +198,30 @@ def load_and_validate_config(
         val = intervals.get(key)
         if not isinstance(val, (int, float)) or val <= 0:
             errors.append(f"config.json: intervals.{key} must be a positive number")
+
+    startup_sync_delay = intervals.get("startup_sync_delay_seconds", 5)
+    if not isinstance(startup_sync_delay, (int, float)) or startup_sync_delay < 0:
+        errors.append("config.json: intervals.startup_sync_delay_seconds must be >= 0")
+
+    sync_batch_pause = intervals.get("sync_batch_pause_seconds", 0.5)
+    if not isinstance(sync_batch_pause, (int, float)) or sync_batch_pause < 0:
+        errors.append("config.json: intervals.sync_batch_pause_seconds must be >= 0")
+
+    sync_max_batches = intervals.get("sync_max_batches_per_cycle", 50)
+    if not isinstance(sync_max_batches, int) or sync_max_batches <= 0:
+        errors.append("config.json: intervals.sync_max_batches_per_cycle must be a positive integer")
+
+    plc_read_timeout = intervals.get("plc_read_timeout_seconds", 2.0)
+    if not isinstance(plc_read_timeout, (int, float)) or plc_read_timeout <= 0:
+        errors.append("config.json: intervals.plc_read_timeout_seconds must be > 0")
+
+    plc_cycle_timeout = intervals.get("plc_cycle_timeout_seconds", 30.0)
+    if not isinstance(plc_cycle_timeout, (int, float)) or plc_cycle_timeout <= 0:
+        errors.append("config.json: intervals.plc_cycle_timeout_seconds must be > 0")
+
+    plc_ads_batch_size = intervals.get("plc_ads_batch_size", 100)
+    if not isinstance(plc_ads_batch_size, int) or plc_ads_batch_size <= 0 or plc_ads_batch_size > 500:
+        errors.append("config.json: intervals.plc_ads_batch_size must be between 1 and 500")
 
     # Validate plc section
     plc_cfg = raw_cfg["plc"]
@@ -232,13 +293,20 @@ def load_and_validate_config(
             "table": table_name.strip(),
             "alerts_table": alerts_table.strip(),
             "connect_timeout_seconds": int(connect_timeout),
+            "read_timeout_seconds": int(read_timeout),
+            "write_timeout_seconds": int(write_timeout),
+            "pool_size": int(pool_size),
         },
         "mqtt": {
-            "server_url": str(env_vals["MQTT_BROKER_URL"]).strip(),
+            "host": mqtt_host,
+            "server_url": mqtt_host,
             "port": mqtt_port,
             "user": str(env_vals["MQTT_USERNAME"]).strip(),
             "pass": str(env_vals["MQTT_PASSWORD"]).strip(),
             "use_tls": mqtt_use_tls,
+            "topic": mqtt_topic,
+            "ask_topic": mqtt_ask_topic,
+            "client_id": mqtt_client_id,
         },
         "sqlite": {
             "path": _resolve_path(sqlite_path.strip()),
@@ -246,9 +314,15 @@ def load_and_validate_config(
         "intervals": {
             "collection_interval_seconds": float(intervals["collection_interval_seconds"]),
             "sync_interval_seconds": float(intervals["sync_interval_seconds"]),
+            "startup_sync_delay_seconds": float(startup_sync_delay),
             "sync_batch_size": int(intervals["sync_batch_size"]),
+            "sync_batch_pause_seconds": float(sync_batch_pause),
+            "sync_max_batches_per_cycle": int(sync_max_batches),
             "loop_sleep_seconds": float(intervals["loop_sleep_seconds"]),
+            "plc_read_timeout_seconds": float(plc_read_timeout),
             "plc_poll_timeout_seconds": float(intervals["plc_poll_timeout_seconds"]),
+            "plc_cycle_timeout_seconds": float(plc_cycle_timeout),
+            "plc_ads_batch_size": int(plc_ads_batch_size),
             "mqtt_retry_seconds": float(intervals["mqtt_retry_seconds"]),
         },
         "plc": {

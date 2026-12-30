@@ -1,0 +1,44 @@
+{
+  "mysql": {
+    "table": "lightbridge_electric_meters",
+    "alerts_table": "lightbridge_alerts",
+    "connect_timeout_seconds": 10
+  },
+  "sqlite": {
+    "path": "data/lightbridge_electric_meters.db"
+  },
+  "intervals": {
+    "collection_interval_seconds": 600,
+    "sync_interval_seconds": 1800,
+    "sync_batch_size": 100,
+    "loop_sleep_seconds": 2,
+    "plc_poll_timeout_seconds": 10,
+    "mqtt_retry_seconds": 30
+  },
+  "plc": {
+    "controller_port": 851,
+    "enable_reset_meter_values": false,
+    "timezone": "Asia/Kolkata",
+    "controllers": {
+      "ELECTRIC-PANEL-ROOM-CX": {
+        "net_id_env": "PLC_NET_ID_ELECTRIC_PANEL_ROOM"
+      },
+      "DOMESTIC-FLUSHING-CX": {
+        "net_id_env": "PLC_NET_ID_DOMESTIC_FLUSHING"
+      },
+      "FIRE-PUMPS-CX": {
+        "net_id_env": "PLC_NET_ID_FIRE_PUMPS"
+      },
+      "UB-JET-FAN": {
+        "net_id_env": "PLC_NET_ID_UB_JET_FAN"
+      }
+    }
+  },
+  "logging": {
+    "file": "logs/lightbridge_electric_meters.log",
+    "level": "INFO",
+    "max_bytes": 5242880,
+    "backup_count": 5,
+    "error_cooldown_seconds": 300
+  }
+}

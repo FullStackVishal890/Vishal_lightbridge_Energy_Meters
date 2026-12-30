@@ -6,15 +6,22 @@ import logging
 import signal
 import sys
 import threading
-import time
 from zoneinfo import ZoneInfo
 
 from config_loader import ConfigError, load_and_validate_config
 from logger_setup import ErrorThrottler, setup_logging
-from sqlite_store import SQLiteStore
+from sqlite_store import SQLiteStore, SingleInstanceError, SingleInstanceLock
 from sync_worker import SyncWorker
 
 logger = logging.getLogger(__name__)
+
+
+def next_aligned_slot(now_dt: datetime, interval_seconds: float) -> datetime:
+    """Return the next wall-clock-aligned slot (e.g. :00, :10, :20) in now_dt's timezone."""
+    midnight = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    elapsed = (now_dt - midnight).total_seconds()
+    next_index = int(elapsed // interval_seconds) + 1
+    return midnight + timedelta(seconds=next_index * interval_seconds)
 
 
 def _handle_reset_meter_values(cfg: dict, controllers: list) -> None:
@@ -40,79 +47,100 @@ def run() -> int:
     setup_logging(cfg["logging"])
     throttler = ErrorThrottler(cooldown_seconds=cfg["logging"]["error_cooldown_seconds"])
 
-    logger.info(
-        "Starting lightbridge_Energy_Meters (PLC->SQLite=%sm/%ss, SQLite->MySQL=%sm/%ss)",
-        int(cfg["intervals"]["collection_interval_seconds"] // 60),
-        int(cfg["intervals"]["collection_interval_seconds"]),
-        int(cfg["intervals"]["sync_interval_seconds"] // 60),
-        int(cfg["intervals"]["sync_interval_seconds"]),
-        extra={"terminal": True},
-    )
-    logger.info(
-        "Config loaded | mysql=%s:%s/%s table=%s | sqlite=%s | collection_interval=%ss | sync_interval=%ss | reset_meter_values=%s",
-        cfg["mysql"]["host"],
-        cfg["mysql"]["port"],
-        cfg["mysql"]["database"],
-        cfg["mysql"]["table"],
-        cfg["sqlite"]["path"],
-        int(cfg["intervals"]["collection_interval_seconds"]),
-        int(cfg["intervals"]["sync_interval_seconds"]),
-        cfg["plc"]["enable_reset_meter_values"],
-        extra={"file_only": True},
-    )
-
-    gvl.controller_port = cfg["plc"]["controller_port"]
-    gvl.mqtt_broker_details = cfg["mqtt"]
+    instance_lock = SingleInstanceLock(cfg["sqlite"]["path"])
+    try:
+        instance_lock.acquire()
+    except SingleInstanceError as exc:
+        logger.error("%s; exiting to prevent duplicate DB access", exc, extra={"terminal": True})
+        return 1
 
     stop_event = threading.Event()
-
-    def _signal_handler(signum, _frame):
-        logger.info("Received signal %s; initiating clean shutdown...", signum, extra={"file_only": True})
-        stop_event.set()
-
-    signal.signal(signal.SIGINT, _signal_handler)
-    signal.signal(signal.SIGTERM, _signal_handler)
-
-    sqlite_store = SQLiteStore(cfg["sqlite"]["path"], timezone_name=cfg["plc"]["timezone"])
-    pending_at_startup = sqlite_store.count_pending()
-    if pending_at_startup > 0:
-        logger.info("Found %d pending readings in SQLite from previous run", pending_at_startup, extra={"file_only": True})
-
-    sync_worker = SyncWorker(
-        sqlite_store=sqlite_store,
-        mysql_cfg=cfg["mysql"],
-        sync_interval_seconds=cfg["intervals"]["sync_interval_seconds"],
-        batch_size=cfg["intervals"]["sync_batch_size"],
-        timezone_name=cfg["plc"]["timezone"],
-        throttler=throttler,
-        stop_event=stop_event,
-    )
-    sync_worker.start()
-
-    # Non-blocking startup checks for PLC and MQTT
-    plc.check_controller_availability(timeout_seconds=cfg["intervals"]["plc_poll_timeout_seconds"])
-    mqtt.connect(cfg["mqtt"], throttler=throttler)
-
-    last_collection_time = None
-    collection_interval = cfg["intervals"]["collection_interval_seconds"]
-    loop_sleep = cfg["intervals"]["loop_sleep_seconds"]
-    poll_timeout = cfg["intervals"]["plc_poll_timeout_seconds"]
-    mqtt_retry = cfg["intervals"]["mqtt_retry_seconds"]
+    sync_worker = None
 
     try:
-        while not stop_event.is_set():
-            mqtt.ensure_connected(cfg["mqtt"], retry_seconds=mqtt_retry, throttler=throttler)
+        logger.info(
+            "Starting lightbridge_Energy_Meters (PLC->SQLite=%sm/%ss, SQLite->MySQL=%sm/%ss)",
+            int(cfg["intervals"]["collection_interval_seconds"] // 60),
+            int(cfg["intervals"]["collection_interval_seconds"]),
+            int(cfg["intervals"]["sync_interval_seconds"] // 60),
+            int(cfg["intervals"]["sync_interval_seconds"]),
+            extra={"terminal": True},
+        )
+        logger.info(
+            "Config loaded | mysql=%s:%s/%s table=%s | mqtt=%s:%s (tls=%s) | sqlite=%s | reset_meter_values=%s",
+            cfg["mysql"]["host"],
+            cfg["mysql"]["port"],
+            cfg["mysql"]["database"],
+            cfg["mysql"]["table"],
+            cfg["mqtt"]["host"],
+            cfg["mqtt"]["port"],
+            cfg["mqtt"]["use_tls"],
+            cfg["sqlite"]["path"],
+            cfg["plc"]["enable_reset_meter_values"],
+            extra={"file_only": True},
+        )
 
-            now = time.monotonic()
-            collection_due = (
-                last_collection_time is None
-                or (now - last_collection_time) >= collection_interval
+        gvl.controller_port = cfg["plc"]["controller_port"]
+        gvl.mqtt_broker_details = cfg["mqtt"]
+
+        def _signal_handler(signum, _frame):
+            logger.info("Received signal %s; initiating clean shutdown...", signum, extra={"file_only": True})
+            stop_event.set()
+
+        signal.signal(signal.SIGINT, _signal_handler)
+        signal.signal(signal.SIGTERM, _signal_handler)
+
+        sqlite_store = SQLiteStore(cfg["sqlite"]["path"], timezone_name=cfg["plc"]["timezone"])
+        pending_at_startup = sqlite_store.count_pending()
+        if pending_at_startup > 0:
+            logger.info(
+                "Found %d pending readings in SQLite from previous run",
+                pending_at_startup,
+                extra={"file_only": True},
             )
+
+        sync_worker = SyncWorker(
+            sqlite_store=sqlite_store,
+            mysql_cfg=cfg["mysql"],
+            sync_interval_seconds=cfg["intervals"]["sync_interval_seconds"],
+            batch_size=cfg["intervals"]["sync_batch_size"],
+            timezone_name=cfg["plc"]["timezone"],
+            throttler=throttler,
+            stop_event=stop_event,
+            batch_pause_seconds=cfg["intervals"]["sync_batch_pause_seconds"],
+            max_batches_per_cycle=cfg["intervals"]["sync_max_batches_per_cycle"],
+            startup_sync_delay_seconds=cfg["intervals"]["startup_sync_delay_seconds"],
+        )
+        sync_worker.start()
+
+        # Non-blocking startup checks for PLC and MQTT
+        plc.check_controller_availability(timeout_seconds=cfg["intervals"]["plc_read_timeout_seconds"])
+        mqtt.connect(cfg["mqtt"], throttler=throttler)
+
+        tz = ZoneInfo(cfg["plc"]["timezone"])
+        collection_interval = cfg["intervals"]["collection_interval_seconds"]
+        loop_sleep = cfg["intervals"]["loop_sleep_seconds"]
+        read_timeout = cfg["intervals"]["plc_read_timeout_seconds"]
+        poll_timeout = cfg["intervals"]["plc_poll_timeout_seconds"]
+        cycle_timeout = cfg["intervals"]["plc_cycle_timeout_seconds"]
+        ads_batch_size = cfg["intervals"]["plc_ads_batch_size"]
+
+        next_slot_dt = next_aligned_slot(datetime.now(tz), collection_interval)
+        logger.info(
+            "Clock-aligned PLC collection scheduled at %s",
+            next_slot_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            extra={"terminal": True},
+        )
+
+        while not stop_event.is_set():
+            now_dt = datetime.now(tz)
+            collection_due = now_dt >= next_slot_dt
             mqtt_requested = bool(gvl.sendMqttData)
 
             if collection_due or mqtt_requested:
                 device_type = gvl.parameter_list[0]
                 controllers = device_type["controllers"]
+                slot_str = next_slot_dt.strftime("%Y-%m-%d %H:%M:%S") if collection_due else now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
                 db_readings, mqtt_items, failed_ctrls = plc.poll_controllers(
                     controllers=controllers,
@@ -120,6 +148,10 @@ def run() -> int:
                     poll_timeout_seconds=poll_timeout,
                     throttler=throttler,
                     timezone_name=cfg["plc"]["timezone"],
+                    read_timeout_seconds=read_timeout,
+                    cycle_timeout_seconds=cycle_timeout,
+                    ads_batch_size=ads_batch_size,
+                    cycle_dt=slot_str,
                 )
 
                 if db_readings:
@@ -138,27 +170,25 @@ def run() -> int:
                             "items": mqtt_items,
                         },
                     }
-                    if mqtt.publish(device_type["mqtt_topic"], json.dumps(payload)):
-                        logger.info("Published MQTT snapshot to %s", device_type["mqtt_topic"], extra={"file_only": True})
+                    mqtt_topic = cfg["mqtt"].get("topic") or device_type["mqtt_topic"]
+                    if mqtt.publish(mqtt_topic, json.dumps(payload)):
+                        logger.info("Published MQTT snapshot to %s", mqtt_topic, extra={"file_only": True})
                     gvl.sendMqttData = False
 
                 if collection_due and db_readings:
                     try:
                         inserted, dups, conflicts = sqlite_store.save_readings(db_readings)
-                        # Advance last_collection_time ONLY after SQLite write succeeds
-                        last_collection_time = now
-                        next_dt = (
-                            datetime.now(ZoneInfo(cfg["plc"]["timezone"]))
-                            + timedelta(seconds=collection_interval)
-                        ).strftime("%Y-%m-%d %H:%M:%S")
+                        next_slot_dt = next_aligned_slot(max(datetime.now(tz), next_slot_dt), collection_interval)
+                        next_str = next_slot_dt.strftime("%Y-%m-%d %H:%M:%S")
                         throttler.clear(logger, "collection_cycle", "Collection recovered")
                         throttler.clear(logger, "sqlite_write", "SQLite write recovered")
                         pending_count = sqlite_store.count_pending()
                         logger.info(
-                            "PLC -> SQLite: %d records saved (pending=%d, next=%s)",
+                            "PLC -> SQLite: %d records saved at %s (pending=%d, next=%s)",
                             len(db_readings),
+                            slot_str,
                             pending_count,
-                            next_dt,
+                            next_str,
                             extra={"terminal": True},
                         )
                         logger.info(
@@ -170,7 +200,6 @@ def run() -> int:
                             extra={"file_only": True},
                         )
                     except Exception as exc:
-                        # Do NOT advance last_collection_time; retry on next loop
                         logger.exception("SQLite write failed: %s", exc, extra={"file_only": True})
                         throttler.log_error(
                             logger,
@@ -178,10 +207,11 @@ def run() -> int:
                             f"Collection failed: SQLite write error ({type(exc).__name__})",
                         )
                 elif collection_due and not db_readings:
+                    next_slot_dt = next_aligned_slot(max(datetime.now(tz), next_slot_dt), collection_interval)
                     if throttler.log_error(
                         logger,
                         "collection_cycle",
-                        f"Collection failed: no readings collected ({failed_ctrls} controller(s) unavailable)",
+                        f"Collection failed at {slot_str}: no readings collected ({failed_ctrls} controller(s) unavailable)",
                     ):
                         threading.Thread(
                             target=sync_worker.record_alert,
@@ -195,7 +225,9 @@ def run() -> int:
         logger.info("Shutting down MQTT and MySQL sync worker...", extra={"file_only": True})
         mqtt.disconnect()
         stop_event.set()
-        sync_worker.join(timeout=10.0)
+        if sync_worker is not None:
+            sync_worker.join(timeout=10.0)
+        instance_lock.release()
         logger.info("Shutdown complete", extra={"file_only": True})
 
     return 0

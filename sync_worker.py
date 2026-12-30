@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 import mysql.connector
 
+from db_pool import get_mysql_pool
 from logger_setup import ErrorThrottler
 from sqlite_store import FLOAT_FIELDS, SQLiteStore, values_match
 
@@ -58,15 +59,23 @@ class SyncWorker:
         timezone_name: str,
         throttler: ErrorThrottler,
         stop_event: threading.Event,
+        batch_pause_seconds: float = 0.5,
+        max_batches_per_cycle: int = 50,
+        startup_sync_delay_seconds: float = 5.0,
     ):
         self.sqlite_store = sqlite_store
         self.mysql_cfg = mysql_cfg
         self.sync_interval_seconds = float(sync_interval_seconds)
         self.batch_size = int(batch_size)
+        self.batch_pause_seconds = float(batch_pause_seconds)
+        self.max_batches_per_cycle = int(max_batches_per_cycle)
+        self.startup_sync_delay_seconds = float(startup_sync_delay_seconds)
         self.tz = ZoneInfo(timezone_name)
         self.throttler = throttler
         self.stop_event = stop_event
         self._thread: Optional[threading.Thread] = None
+        self._sync_lock = threading.Lock()
+        self._pool = get_mysql_pool(mysql_cfg)
 
     def start(self) -> None:
         self._thread = threading.Thread(
@@ -100,45 +109,44 @@ class SyncWorker:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
 
-    def _connect_mysql(self) -> mysql.connector.MySQLConnection:
-        return mysql.connector.connect(
-            host=self.mysql_cfg["host"],
-            port=self.mysql_cfg["port"],
-            user=self.mysql_cfg["user"],
-            password=self.mysql_cfg["password"],
-            database=self.mysql_cfg["database"],
-            connection_timeout=self.mysql_cfg.get("connect_timeout_seconds", 10),
-            autocommit=False,
-        )
+    def _insert_alert_on_conn(
+        self, conn: Any, alert_type: int, message: str, dt_str: Optional[str] = None
+    ) -> None:
+        alerts_table = self.mysql_cfg.get("alerts_table")
+        if not alerts_table:
+            return
+        cursor = conn.cursor()
+        try:
+            ts = dt_str or datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
+            sql = f"INSERT INTO {alerts_table} (dt, type, message, ack) VALUES (%s, %s, %s, %s)"
+            cursor.execute(sql, (ts, int(alert_type), str(message)[:300], 0))
+            conn.commit()
+        finally:
+            cursor.close()
 
     def record_alert(self, alert_type: int, message: str, dt_str: Optional[str] = None) -> bool:
         """Insert an alert row into the configured MySQL alerts table without crashing on failure."""
         alerts_table = self.mysql_cfg.get("alerts_table")
         if not alerts_table:
             return False
-        conn = None
-        cursor = None
         try:
-            conn = self._connect_mysql()
-            cursor = conn.cursor()
-            ts = dt_str or datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
-            sql = f"INSERT INTO {alerts_table} (dt, type, message, ack) VALUES (%s, %s, %s, %s)"
-            cursor.execute(sql, (ts, int(alert_type), str(message)[:300], 0))
-            conn.commit()
-            return True
+            with self._pool.borrow_connection() as conn:
+                self._insert_alert_on_conn(conn, alert_type, message, dt_str=dt_str)
+                return True
         except Exception as exc:
             logger.warning("Failed to record alert to %s: %s", alerts_table, exc, extra={"file_only": True})
             return False
-        finally:
-            if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
-            if conn is not None and conn.is_connected():
-                conn.close()
 
     def _run_loop(self) -> None:
+        # Startup sync shortly after launch if not stopped
+        if not self.stop_event.wait(timeout=self.startup_sync_delay_seconds):
+            if self.sqlite_store.count_pending() > 0:
+                logger.info("Running startup MySQL sync for pending backlog...", extra={"file_only": True})
+                try:
+                    self.sync_once()
+                except Exception as exc:
+                    self.throttler.log_error(logger, "sync_unexpected", f"Unexpected startup sync error: {exc}")
+
         while not self.stop_event.is_set():
             # Wait for sync interval or stop signal
             if self.stop_event.wait(timeout=self.sync_interval_seconds):
@@ -153,7 +161,7 @@ class SyncWorker:
             logger.info("Next MySQL sync scheduled at %s", next_dt, extra={"file_only": True})
 
     def sync_once(self) -> Dict[str, int]:
-        """Sync all pending batches from SQLite to MySQL. Returns summary counts."""
+        """Sync pending batches from SQLite to MySQL using one reused connection. Returns summary counts."""
         stats = {
             "inserted": 0,
             "already_synced": 0,
@@ -161,59 +169,86 @@ class SyncWorker:
             "invalid": 0,
             "cleared": 0,
             "connection_errors": 0,
+            "batches": 0,
         }
+        if not self._sync_lock.acquire(blocking=False):
+            logger.warning("Sync already in progress; skipping overlapping sync trigger", extra={"file_only": True})
+            return stats
 
-        while not self.stop_event.is_set():
-            batch = self.sqlite_store.get_pending_batch(limit=self.batch_size)
-            if not batch:
-                break
+        try:
+            batches_processed = 0
+            reconnected_once = False
+            pending_alerts: List[Tuple[int, str]] = []
 
-            valid_rows: List[Dict[str, Any]] = []
-            for row in batch:
-                reason = validate_record(row)
-                if reason:
-                    logger.warning(
-                        "Moving invalid record id=%s (meter=%s, dt=%s) to failed_records: %s",
-                        row.get("id"),
-                        row.get("meter_id"),
-                        row.get("dt"),
-                        reason,
+            def _next_valid_batch() -> Optional[List[Dict[str, Any]]]:
+                while not self.stop_event.is_set() and batches_processed < self.max_batches_per_cycle:
+                    batch = self.sqlite_store.get_pending_batch(limit=self.batch_size)
+                    if not batch:
+                        return None
+                    valid_rows: List[Dict[str, Any]] = []
+                    for row in batch:
+                        reason = validate_record(row)
+                        if reason:
+                            logger.warning(
+                                "Moving invalid record id=%s (meter=%s, dt=%s) to failed_records: %s",
+                                row.get("id"),
+                                row.get("meter_id"),
+                                row.get("dt"),
+                                reason,
+                            )
+                            self.sqlite_store.move_to_failed(row, reason)
+                            stats["invalid"] += 1
+                            pending_alerts.append((2, f"Invalid meter reading skipped ({row.get('meter_id')}): {reason}"))
+                        else:
+                            valid_rows.append(row)
+                    if valid_rows:
+                        return valid_rows
+                return None
+
+            pending_valid = _next_valid_batch()
+            while pending_valid is not None and not self.stop_event.is_set():
+                try:
+                    with self._pool.borrow_connection() as conn:
+                        self.throttler.clear(logger, "mysql_connect", "MySQL connection restored")
+                        while pending_valid is not None and not self.stop_event.is_set():
+                            if batches_processed > 0 and self.batch_pause_seconds > 0:
+                                if self.stop_event.wait(timeout=self.batch_pause_seconds):
+                                    break
+                            batch_stats = self._sync_batch(conn, pending_valid)
+                            for k, v in batch_stats.items():
+                                stats[k] += v
+                            batches_processed += 1
+                            stats["batches"] += 1
+                            pending_valid = _next_valid_batch()
+                except mysql.connector.Error as exc:
+                    if batches_processed > 0 and not reconnected_once:
+                        reconnected_once = True
+                        logger.warning(
+                            "MySQL connection dropped mid-cycle; borrowing fresh pooled connection: %s",
+                            exc,
+                            extra={"file_only": True},
+                        )
+                        continue
+                    stats["connection_errors"] += 1
+                    pending = self.sqlite_store.count_pending()
+                    logger.exception(
+                        "MySQL sync connection/query error (pending=%d): %s",
+                        pending,
+                        exc,
+                        extra={"file_only": True},
                     )
-                    self.sqlite_store.move_to_failed(row, reason)
-                    stats["invalid"] += 1
-                    self.record_alert(2, f"Invalid meter reading skipped ({row.get('meter_id')}): {reason}")
-                else:
-                    valid_rows.append(row)
+                    reason = f"MySQL error {exc.errno}" if getattr(exc, "errno", None) else type(exc).__name__
+                    self.throttler.log_error(
+                        logger,
+                        "mysql_connect",
+                        f"MySQL sync failed: {reason} (pending={pending})",
+                    )
+                    break
+        finally:
+            self._sync_lock.release()
 
-            if not valid_rows:
-                continue
-
-            conn = None
-            try:
-                conn = self._connect_mysql()
-                self.throttler.clear(logger, "mysql_connect", "MySQL connection restored")
-                batch_stats = self._sync_batch(conn, valid_rows)
-                for k, v in batch_stats.items():
-                    stats[k] += v
-            except mysql.connector.Error as exc:
-                stats["connection_errors"] += 1
-                pending = self.sqlite_store.count_pending()
-                logger.exception(
-                    "MySQL sync connection/query error (pending=%d): %s",
-                    pending,
-                    exc,
-                    extra={"file_only": True},
-                )
-                reason = f"MySQL error {exc.errno}" if getattr(exc, "errno", None) else type(exc).__name__
-                self.throttler.log_error(
-                    logger,
-                    "mysql_connect",
-                    f"MySQL sync failed: {reason} (pending={pending})",
-                )
-                break
-            finally:
-                if conn is not None and conn.is_connected():
-                    conn.close()
+        for alert_type, alert_msg in pending_alerts:
+            self.record_alert(alert_type, alert_msg)
 
         next_dt = (datetime.now(self.tz) + timedelta(seconds=self.sync_interval_seconds)).strftime(
             "%Y-%m-%d %H:%M:%S"
@@ -237,7 +272,8 @@ class SyncWorker:
             )
         elif any(stats[k] > 0 for k in ("inserted", "already_synced", "conflicts", "invalid", "cleared")):
             logger.info(
-                "Sync cycle complete: inserted=%d, already_synced=%d, cleared_from_sqlite=%d, conflicts=%d, invalid=%d, pending_remaining=%d",
+                "Sync cycle complete: batches=%d, inserted=%d, already_synced=%d, cleared_from_sqlite=%d, conflicts=%d, invalid=%d, pending_remaining=%d",
+                stats["batches"],
                 stats["inserted"],
                 stats["already_synced"],
                 stats["cleared"],
@@ -311,10 +347,14 @@ class SyncWorker:
                             existing_mysql_values=remote,
                         )
                         batch_stats["conflicts"] += 1
-                        self.record_alert(
-                            2,
-                            f"Conflict on meter {row['meter_id']} at {row['dt']}: MySQL values differ from SQLite",
-                        )
+                        try:
+                            self._insert_alert_on_conn(
+                                conn,
+                                2,
+                                f"Conflict on meter {row['meter_id']} at {row['dt']}: MySQL values differ from SQLite",
+                            )
+                        except Exception as alert_exc:
+                            logger.warning("Failed to record conflict alert: %s", alert_exc, extra={"file_only": True})
                 else:
                     to_insert.append(row)
 

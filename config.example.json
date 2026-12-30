@@ -2,7 +2,10 @@
   "mysql": {
     "table": "lightbridge_electric_meters",
     "alerts_table": "lightbridge_alerts",
-    "connect_timeout_seconds": 10
+    "connect_timeout_seconds": 10,
+    "read_timeout_seconds": 15,
+    "write_timeout_seconds": 15,
+    "pool_size": 3
   },
   "sqlite": {
     "path": "data/lightbridge_electric_meters.db"
@@ -10,9 +13,15 @@
   "intervals": {
     "collection_interval_seconds": 600,
     "sync_interval_seconds": 1800,
+    "startup_sync_delay_seconds": 5,
     "sync_batch_size": 100,
+    "sync_batch_pause_seconds": 0.5,
+    "sync_max_batches_per_cycle": 50,
     "loop_sleep_seconds": 2,
+    "plc_read_timeout_seconds": 2,
     "plc_poll_timeout_seconds": 10,
+    "plc_cycle_timeout_seconds": 30,
+    "plc_ads_batch_size": 100,
     "mqtt_retry_seconds": 30
   },
   "plc": {
