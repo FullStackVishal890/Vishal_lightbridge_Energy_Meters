@@ -89,12 +89,15 @@ def load_and_validate_config(
         "MYSQL_PASSWORD",
         "MYSQL_DATABASE",
         "MQTT_PORT",
-        "MQTT_USERNAME",
-        "MQTT_PASSWORD",
     ]
     for key in required_env:
         if _is_missing_or_placeholder(env_vals.get(key)):
             errors.append(f".env: missing or placeholder value for {key}")
+
+    for optional_secret in ("MQTT_USERNAME", "MQTT_PASSWORD"):
+        raw_val = env_vals.get(optional_secret)
+        if raw_val is not None and str(raw_val).strip() in (_PLACEHOLDER_VALUES - {""}):
+            errors.append(f".env: placeholder value for {optional_secret}")
 
     raw_mqtt_broker = env_vals.get("MQTT_BROKER")
     mqtt_broker_key = "MQTT_BROKER"
@@ -310,8 +313,8 @@ def load_and_validate_config(
             "host": mqtt_host,
             "server_url": mqtt_host,
             "port": mqtt_port,
-            "user": str(env_vals["MQTT_USERNAME"]).strip(),
-            "pass": str(env_vals["MQTT_PASSWORD"]).strip(),
+            "user": str(env_vals.get("MQTT_USERNAME") or "").strip(),
+            "pass": str(env_vals.get("MQTT_PASSWORD") or "").strip(),
             "use_tls": mqtt_use_tls,
             "ca_cert": mqtt_ca_cert,
             "topic": mqtt_topic,
