@@ -370,3 +370,51 @@ def test_sync_worker_reuses_one_pooled_connection_across_batches(tmp_path, app_c
             )
             conn.commit()
             cur.close()
+
+
+def test_mqtt_ca_cert_validation_and_tls_setup(tmp_path):
+    env_file = tmp_path / ".env"
+    cfg_file = tmp_path / "config.json"
+    ca_file = tmp_path / "emqx-ca.crt"
+    ca_file.write_text("dummy-cert", encoding="utf-8")
+    cfg_file.write_text(open("config.json", "r", encoding="utf-8").read(), encoding="utf-8")
+
+    base_env = [
+        "MYSQL_HOST=127.0.0.1",
+        "MYSQL_PORT=3306",
+        "MYSQL_USER=u",
+        "MYSQL_PASSWORD=p",
+        "MYSQL_DATABASE=db",
+        "MQTT_BROKER=broker.emqx.example.com",
+        "MQTT_PORT=8883",
+        "MQTT_USERNAME=emqx_user",
+        "MQTT_PASSWORD=emqx_pass",
+        "MQTT_USE_TLS=true",
+        "PLC_NET_ID_ELECTRIC_PANEL_ROOM=192.168.20.55.1.1",
+        "PLC_NET_ID_DOMESTIC_FLUSHING=192.168.20.60.1.1",
+        "PLC_NET_ID_FIRE_PUMPS=192.168.20.56.1.1",
+        "PLC_NET_ID_UB_JET_FAN=192.168.20.62.1.1",
+    ]
+
+    # Missing CA cert path must fail validation
+    env_file.write_text("\n".join(base_env + [f"MQTT_CA_CERT={tmp_path / 'missing.crt'}"]), encoding="utf-8")
+    with pytest.raises(ConfigError, match="MQTT_CA_CERT file not found"):
+        load_and_validate_config(str(env_file), str(cfg_file))
+
+    # Existing CA cert path loads and is passed to tls_set
+    env_file.write_text("\n".join(base_env + [f"MQTT_CA_CERT={ca_file}"]), encoding="utf-8")
+    loaded = load_and_validate_config(str(env_file), str(cfg_file))
+    assert loaded["mqtt"]["ca_cert"] == str(ca_file)
+    assert loaded["mqtt"]["use_tls"] is True
+
+    with mock.patch.object(mqtt_service.mqttc, "tls_set") as mock_tls, mock.patch.object(
+        mqtt_service.mqttc, "connect_async"
+    ), mock.patch.object(mqtt_service.mqttc, "loop_start"):
+        mqtt_service._tls_configured = False
+        mqtt_service._loop_started = False
+        ok = mqtt_service.connect(loaded["mqtt"])
+        assert ok is True
+        mock_tls.assert_called_once()
+        assert mock_tls.call_args.kwargs.get("ca_certs") == str(ca_file)
+        mqtt_service._tls_configured = False
+        mqtt_service._loop_started = False

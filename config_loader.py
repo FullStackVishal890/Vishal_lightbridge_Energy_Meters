@@ -145,6 +145,15 @@ def load_and_validate_config(
 
     mqtt_use_tls = _parse_bool(env_vals.get("MQTT_USE_TLS"), default=(mqtt_port == 8883))
 
+    raw_ca_cert = env_vals.get("MQTT_CA_CERT")
+    if _is_missing_or_placeholder(raw_ca_cert):
+        raw_ca_cert = env_vals.get("MQTT_CA_CERTS")
+    mqtt_ca_cert: Optional[str] = None
+    if raw_ca_cert is not None and str(raw_ca_cert).strip() not in _PLACEHOLDER_VALUES:
+        mqtt_ca_cert = _resolve_path(str(raw_ca_cert).strip())
+        if not os.path.isfile(mqtt_ca_cert):
+            errors.append(f".env: MQTT_CA_CERT file not found at {mqtt_ca_cert}")
+
     try:
         with open(config_path, "r", encoding="utf-8") as f:
             raw_cfg = json.load(f)
@@ -304,6 +313,7 @@ def load_and_validate_config(
             "user": str(env_vals["MQTT_USERNAME"]).strip(),
             "pass": str(env_vals["MQTT_PASSWORD"]).strip(),
             "use_tls": mqtt_use_tls,
+            "ca_cert": mqtt_ca_cert,
             "topic": mqtt_topic,
             "ask_topic": mqtt_ask_topic,
             "client_id": mqtt_client_id,

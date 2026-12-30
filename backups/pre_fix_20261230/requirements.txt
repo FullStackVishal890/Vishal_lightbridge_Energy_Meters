@@ -1,6 +1,0 @@
-mysql-connector-python
-paho-mqtt
-pyads
-python-dotenv
-requests
-tzdata

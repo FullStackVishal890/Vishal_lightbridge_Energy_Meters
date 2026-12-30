@@ -216,7 +216,12 @@ def connect(
             if cfg.get("user"):
                 mqttc.username_pw_set(cfg["user"], cfg.get("pass", ""))
             if cfg.get("use_tls") and not _tls_configured:
-                mqttc.tls_set(tls_version=ssl.PROTOCOL_TLSv1_2)
+                ca_cert = str(cfg.get("ca_cert") or "").strip() or None
+                tls_version = getattr(ssl, "PROTOCOL_TLS_CLIENT", ssl.PROTOCOL_TLSv1_2)
+                if ca_cert:
+                    mqttc.tls_set(ca_certs=ca_cert, tls_version=tls_version)
+                else:
+                    mqttc.tls_set(tls_version=tls_version)
                 _tls_configured = True
 
             logger.info(
