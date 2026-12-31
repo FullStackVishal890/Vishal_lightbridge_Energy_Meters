@@ -181,6 +181,7 @@ def poll_controllers(
 
         items = controller.get("items", [])
         ctrl_timed_out = False
+        any_meter_ok = False
         try:
             batch_results: Optional[Dict[str, Any]] = None
             try:
@@ -266,10 +267,11 @@ def poll_controllers(
 
                 mqtt_items.append(mqtt_item_data)
                 if meter_ok:
+                    any_meter_ok = True
                     db_readings.append(row_data)
 
             if controller_statuses_out is not None:
-                controller_statuses_out[net_id] = not ctrl_timed_out
+                controller_statuses_out[net_id] = (not ctrl_timed_out) and (not items or any_meter_ok)
 
             ctrl_elapsed_ms = (time.monotonic() - ctrl_start) * 1000.0
             logger.info(

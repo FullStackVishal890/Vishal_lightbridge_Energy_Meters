@@ -273,6 +273,7 @@ class EmailAlertManager:
 
             if (
                 event.get("status") == "connected"
+                and int(event.get("disconnection_email_sent") or 0)
                 and not int(event.get("reconnection_email_sent") or 0)
             ):
                 subject, body = build_plc_email_content(event, "reconnection")
