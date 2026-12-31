@@ -63,6 +63,44 @@ def _resolve_path(path_value: str) -> str:
     return os.path.join(PROJECT_DIR, path_value)
 
 
+def _validate_broker_host(raw_val: Optional[str], key_name: str, errors: list) -> str:
+    if _is_missing_or_placeholder(raw_val):
+        errors.append(f".env: missing or placeholder value for {key_name}")
+        return ""
+    host = str(raw_val).strip()
+    if "://" in host or "/" in host or ":" in host or any(ch.isspace() for ch in host):
+        errors.append(
+            f".env: {key_name} must be a hostname or IP only (no scheme, port, or path)"
+        )
+        return ""
+    return host
+
+
+def _validate_port(raw_val: Optional[str], key_name: str, default: int, errors: list) -> int:
+    if _is_missing_or_placeholder(raw_val):
+        return default
+    try:
+        port = int(str(raw_val).strip())
+        if port <= 0 or port > 65535:
+            errors.append(f".env: {key_name} must be between 1 and 65535")
+            return default
+        return port
+    except ValueError:
+        errors.append(f".env: {key_name} must be an integer")
+        return default
+
+
+def _build_test_topic(raw_val: Optional[str], default_name: str, prefix: str, key_name: str, errors: list) -> str:
+    if raw_val is not None and str(raw_val).strip() in (_PLACEHOLDER_VALUES - {""}):
+        errors.append(f".env: placeholder value for {key_name}")
+        return ""
+    base = str(raw_val).strip() if raw_val is not None and str(raw_val).strip() else default_name
+    topic = base if base.startswith(prefix) else f"{prefix}{base.lstrip('/')}"
+    if not topic.startswith("test/") or len(topic) <= len("test/"):
+        errors.append(f".env: resolved {key_name} ({topic!r}) must start with 'test/'")
+    return topic
+
+
 def load_and_validate_config(
     env_path: str = DEFAULT_ENV_PATH,
     config_path: str = DEFAULT_CONFIG_PATH,
@@ -82,73 +120,114 @@ def load_and_validate_config(
     # Load .env strictly from the app directory (never from parent folders)
     env_vals = dotenv_values(env_path)
 
+    raw_mode = env_vals.get("MQTT_MODE")
+    if raw_mode is None or not str(raw_mode).strip():
+        mqtt_mode = "main"
+    else:
+        mqtt_mode = str(raw_mode).strip().lower()
+        if mqtt_mode not in ("main", "test"):
+            raise ConfigError(
+                f".env: invalid MQTT_MODE={raw_mode!r}. Allowed values are 'main' or 'test'."
+            )
+
     required_env = [
         "MYSQL_HOST",
         "MYSQL_PORT",
         "MYSQL_USER",
         "MYSQL_PASSWORD",
         "MYSQL_DATABASE",
-        "MQTT_PORT",
     ]
+    if mqtt_mode == "main":
+        required_env.append("MQTT_PORT")
     for key in required_env:
         if _is_missing_or_placeholder(env_vals.get(key)):
             errors.append(f".env: missing or placeholder value for {key}")
 
-    for optional_secret in ("MQTT_USERNAME", "MQTT_PASSWORD"):
-        raw_val = env_vals.get(optional_secret)
-        if raw_val is not None and str(raw_val).strip() in (_PLACEHOLDER_VALUES - {""}):
-            errors.append(f".env: placeholder value for {optional_secret}")
+    mysql_port = _validate_port(env_vals.get("MYSQL_PORT"), "MYSQL_PORT", 3306, errors)
 
-    raw_mqtt_broker = env_vals.get("MQTT_BROKER")
+    main_client_id = str(env_vals.get("MQTT_CLIENT_ID") or "").strip()
+    if mqtt_mode == "main":
+        for optional_secret in ("MQTT_USERNAME", "MQTT_PASSWORD"):
+            raw_val = env_vals.get(optional_secret)
+            if raw_val is not None and str(raw_val).strip() in (_PLACEHOLDER_VALUES - {""}):
+                errors.append(f".env: placeholder value for {optional_secret}")
 
-    mqtt_host = ""
-    if _is_missing_or_placeholder(raw_mqtt_broker):
-        errors.append(".env: missing or placeholder value for MQTT_BROKER")
+        mqtt_host = _validate_broker_host(env_vals.get("MQTT_BROKER"), "MQTT_BROKER", errors)
+        raw_client_id = env_vals.get("MQTT_CLIENT_ID")
+        if raw_client_id is not None and str(raw_client_id).strip() in (_PLACEHOLDER_VALUES - {""}):
+            errors.append(".env: placeholder value for MQTT_CLIENT_ID (set a client ID or leave blank for auto)")
+        mqtt_client_id = main_client_id
+
+        mqtt_topic = str(env_vals.get("MQTT_TOPIC") or "lightbridgeElectricMeters").strip()
+        mqtt_ask_topic = str(env_vals.get("MQTT_ASK_TOPIC") or "lightbridgeElectricMeters-ask").strip()
+        if not mqtt_topic or mqtt_topic in _PLACEHOLDER_VALUES:
+            errors.append(".env: invalid MQTT_TOPIC")
+        if not mqtt_ask_topic or mqtt_ask_topic in _PLACEHOLDER_VALUES:
+            errors.append(".env: invalid MQTT_ASK_TOPIC")
+
+        mqtt_port = _validate_port(env_vals.get("MQTT_PORT"), "MQTT_PORT", 1883, errors)
+        mqtt_use_tls = _parse_bool(env_vals.get("MQTT_USE_TLS"), default=(mqtt_port == 8883))
+
+        raw_ca_cert = env_vals.get("MQTT_CA_CERT")
+        mqtt_ca_cert: Optional[str] = None
+        if raw_ca_cert is not None and str(raw_ca_cert).strip() not in _PLACEHOLDER_VALUES:
+            mqtt_ca_cert = _resolve_path(str(raw_ca_cert).strip())
+            if not os.path.isfile(mqtt_ca_cert):
+                errors.append(f".env: MQTT_CA_CERT file not found at {mqtt_ca_cert}")
+
+        mqtt_user = str(env_vals.get("MQTT_USERNAME") or "").strip()
+        mqtt_pass = str(env_vals.get("MQTT_PASSWORD") or "").strip()
     else:
-        mqtt_host = str(raw_mqtt_broker).strip()
-        if "://" in mqtt_host or "/" in mqtt_host or ":" in mqtt_host or any(ch.isspace() for ch in mqtt_host):
-            errors.append(
-                ".env: MQTT_BROKER must be a hostname or IP only (no scheme, port, or path)"
-            )
+        for test_required in (
+            "TEST_MQTT_BROKER",
+            "TEST_MQTT_PORT",
+            "TEST_MQTT_USE_TLS",
+            "TEST_MQTT_CLIENT_ID",
+            "TEST_MQTT_TOPIC_PREFIX",
+        ):
+            if _is_missing_or_placeholder(env_vals.get(test_required)):
+                errors.append(f".env: missing or placeholder value for {test_required} (required in test mode)")
 
-    raw_client_id = env_vals.get("MQTT_CLIENT_ID")
-    if raw_client_id is not None and str(raw_client_id).strip() in (_PLACEHOLDER_VALUES - {""}):
-        errors.append(".env: placeholder value for MQTT_CLIENT_ID (set a client ID or leave blank for auto)")
-    mqtt_client_id = str(raw_client_id).strip() if raw_client_id is not None else ""
+        for optional_secret in ("TEST_MQTT_USERNAME", "TEST_MQTT_PASSWORD"):
+            raw_val = env_vals.get(optional_secret)
+            if raw_val is not None and str(raw_val).strip() in (_PLACEHOLDER_VALUES - {""}):
+                errors.append(f".env: placeholder value for {optional_secret}")
 
-    mqtt_topic = str(env_vals.get("MQTT_TOPIC") or "lightbridgeElectricMeters").strip()
-    mqtt_ask_topic = str(env_vals.get("MQTT_ASK_TOPIC") or "lightbridgeElectricMeters-ask").strip()
-    if not mqtt_topic or mqtt_topic in _PLACEHOLDER_VALUES:
-        errors.append(".env: invalid MQTT_TOPIC")
-    if not mqtt_ask_topic or mqtt_ask_topic in _PLACEHOLDER_VALUES:
-        errors.append(".env: invalid MQTT_ASK_TOPIC")
+        mqtt_host = _validate_broker_host(env_vals.get("TEST_MQTT_BROKER"), "TEST_MQTT_BROKER", errors) if not _is_missing_or_placeholder(env_vals.get("TEST_MQTT_BROKER")) else ""
+        mqtt_port = _validate_port(env_vals.get("TEST_MQTT_PORT"), "TEST_MQTT_PORT", 1883, errors)
 
-    mysql_port = 3306
-    if not _is_missing_or_placeholder(env_vals.get("MYSQL_PORT")):
-        try:
-            mysql_port = int(str(env_vals["MYSQL_PORT"]).strip())
-            if mysql_port <= 0 or mysql_port > 65535:
-                errors.append(".env: MYSQL_PORT must be between 1 and 65535")
-        except ValueError:
-            errors.append(".env: MYSQL_PORT must be an integer")
+        mqtt_use_tls = False
+        if not _is_missing_or_placeholder(env_vals.get("TEST_MQTT_USE_TLS")):
+            try:
+                mqtt_use_tls = _parse_bool(env_vals.get("TEST_MQTT_USE_TLS"))
+            except ConfigError as exc:
+                errors.append(f".env: TEST_MQTT_USE_TLS {exc}")
 
-    mqtt_port = 1883
-    if not _is_missing_or_placeholder(env_vals.get("MQTT_PORT")):
-        try:
-            mqtt_port = int(str(env_vals["MQTT_PORT"]).strip())
-            if mqtt_port <= 0 or mqtt_port > 65535:
-                errors.append(".env: MQTT_PORT must be between 1 and 65535")
-        except ValueError:
-            errors.append(".env: MQTT_PORT must be an integer")
+        mqtt_client_id = str(env_vals.get("TEST_MQTT_CLIENT_ID") or "").strip()
+        if mqtt_client_id and main_client_id and mqtt_client_id == main_client_id:
+            errors.append(".env: TEST_MQTT_CLIENT_ID must differ from MQTT_CLIENT_ID")
 
-    mqtt_use_tls = _parse_bool(env_vals.get("MQTT_USE_TLS"), default=(mqtt_port == 8883))
+        raw_prefix = str(env_vals.get("TEST_MQTT_TOPIC_PREFIX") or "").strip()
+        if raw_prefix and not raw_prefix.startswith("test/"):
+            errors.append(".env: TEST_MQTT_TOPIC_PREFIX must start with 'test/'")
+        topic_prefix = raw_prefix if raw_prefix.endswith("/") else f"{raw_prefix}/"
 
-    raw_ca_cert = env_vals.get("MQTT_CA_CERT")
-    mqtt_ca_cert: Optional[str] = None
-    if raw_ca_cert is not None and str(raw_ca_cert).strip() not in _PLACEHOLDER_VALUES:
-        mqtt_ca_cert = _resolve_path(str(raw_ca_cert).strip())
-        if not os.path.isfile(mqtt_ca_cert):
-            errors.append(f".env: MQTT_CA_CERT file not found at {mqtt_ca_cert}")
+        mqtt_topic = _build_test_topic(
+            env_vals.get("TEST_MQTT_TOPIC"), "lightbridgeElectricMeters", topic_prefix, "TEST_MQTT_TOPIC", errors
+        )
+        mqtt_ask_topic = _build_test_topic(
+            env_vals.get("TEST_MQTT_ASK_TOPIC"), "lightbridgeElectricMeters-ask", topic_prefix, "TEST_MQTT_ASK_TOPIC", errors
+        )
+
+        raw_ca_cert = env_vals.get("TEST_MQTT_CA_CERT")
+        mqtt_ca_cert = None
+        if raw_ca_cert is not None and str(raw_ca_cert).strip() not in _PLACEHOLDER_VALUES:
+            mqtt_ca_cert = _resolve_path(str(raw_ca_cert).strip())
+            if not os.path.isfile(mqtt_ca_cert):
+                errors.append(f".env: TEST_MQTT_CA_CERT file not found at {mqtt_ca_cert}")
+
+        mqtt_user = str(env_vals.get("TEST_MQTT_USERNAME") or "").strip()
+        mqtt_pass = str(env_vals.get("TEST_MQTT_PASSWORD") or "").strip()
 
     try:
         with open(config_path, "r", encoding="utf-8") as f:
@@ -189,6 +268,28 @@ def load_and_validate_config(
     sqlite_path = raw_cfg["sqlite"].get("path", "")
     if not isinstance(sqlite_path, str) or not sqlite_path.strip():
         errors.append("config.json: sqlite.path must be a non-empty string")
+
+    test_table = ""
+    test_alerts_table = ""
+    test_sqlite_path = ""
+    if mqtt_mode == "test":
+        test_table = mysql_cfg.get("test_table", "")
+        if not isinstance(test_table, str) or not _TABLE_NAME_RE.match(test_table):
+            errors.append("config.json: mysql.test_table must be a non-empty alphanumeric/underscore identifier in test mode")
+        elif test_table == table_name:
+            errors.append("config.json: mysql.test_table must differ from mysql.table")
+
+        test_alerts_table = mysql_cfg.get("test_alerts_table", "")
+        if not isinstance(test_alerts_table, str) or not _TABLE_NAME_RE.match(test_alerts_table):
+            errors.append("config.json: mysql.test_alerts_table must be a non-empty alphanumeric/underscore identifier in test mode")
+        elif test_alerts_table == alerts_table:
+            errors.append("config.json: mysql.test_alerts_table must differ from mysql.alerts_table")
+
+        test_sqlite_path = raw_cfg["sqlite"].get("test_path", "")
+        if not isinstance(test_sqlite_path, str) or not test_sqlite_path.strip():
+            errors.append("config.json: sqlite.test_path must be a non-empty string in test mode")
+        elif _resolve_path(test_sqlite_path.strip()) == _resolve_path(sqlite_path.strip()):
+            errors.append("config.json: sqlite.test_path must differ from sqlite.path")
 
     # Validate intervals section
     intervals = raw_cfg["intervals"]
@@ -288,25 +389,31 @@ def load_and_validate_config(
     if errors:
         raise ConfigError("Configuration validation failed:\n  - " + "\n  - ".join(errors))
 
+    active_table = test_table.strip() if mqtt_mode == "test" else table_name.strip()
+    active_alerts_table = test_alerts_table.strip() if mqtt_mode == "test" else alerts_table.strip()
+    active_sqlite_path = _resolve_path(test_sqlite_path.strip() if mqtt_mode == "test" else sqlite_path.strip())
+
     return {
+        "mode": mqtt_mode,
         "mysql": {
             "host": str(env_vals["MYSQL_HOST"]).strip(),
             "port": mysql_port,
             "user": str(env_vals["MYSQL_USER"]).strip(),
             "password": str(env_vals["MYSQL_PASSWORD"]).strip(),
             "database": str(env_vals["MYSQL_DATABASE"]).strip(),
-            "table": table_name.strip(),
-            "alerts_table": alerts_table.strip(),
+            "table": active_table,
+            "alerts_table": active_alerts_table,
             "connect_timeout_seconds": int(connect_timeout),
             "read_timeout_seconds": int(read_timeout),
             "write_timeout_seconds": int(write_timeout),
             "pool_size": int(pool_size),
         },
         "mqtt": {
+            "mode": mqtt_mode,
             "host": mqtt_host,
             "port": mqtt_port,
-            "user": str(env_vals.get("MQTT_USERNAME") or "").strip(),
-            "pass": str(env_vals.get("MQTT_PASSWORD") or "").strip(),
+            "user": mqtt_user,
+            "pass": mqtt_pass,
             "use_tls": mqtt_use_tls,
             "ca_cert": mqtt_ca_cert,
             "topic": mqtt_topic,
@@ -314,7 +421,7 @@ def load_and_validate_config(
             "client_id": mqtt_client_id,
         },
         "sqlite": {
-            "path": _resolve_path(sqlite_path.strip()),
+            "path": active_sqlite_path,
         },
         "intervals": {
             "collection_interval_seconds": float(intervals["collection_interval_seconds"]),

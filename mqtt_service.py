@@ -24,6 +24,8 @@ _MAX_QUEUE_SIZE = 20
 _connected = False
 _loop_started = False
 _tls_configured = False
+_mode = "main"
+_allow_control_commands = True
 _configured_host = ""
 _configured_port = 0
 _ask_topic = _DEFAULT_ASK_TOPIC
@@ -73,6 +75,14 @@ def _flush_queue() -> None:
 
 def handle_message(topic: str, payload: str) -> None:
     if topic == _ask_topic:
+        if not _allow_control_commands:
+            logger.info(
+                "Ignoring MQTT control command on %s in %s mode",
+                topic,
+                _mode,
+                extra={"file_only": True},
+            )
+            return
         logger.info("Received MQTT data request on %s", topic, extra={"file_only": True})
         if payload == "send-data":
             gvl.sendMqttData = True
@@ -187,7 +197,7 @@ def connect(
     throttler: Optional[ErrorThrottler] = None,
 ) -> bool:
     """Start non-blocking background MQTT connection (connect_async + loop_start)."""
-    global mqttc, _loop_started, _tls_configured, _configured_host, _configured_port, _ask_topic, _throttler
+    global mqttc, _loop_started, _tls_configured, _mode, _allow_control_commands, _configured_host, _configured_port, _ask_topic, _throttler
     cfg = mqtt_cfg or gvl.mqtt_broker_details
     if not cfg:
         logger.error("MQTT configuration is not loaded")
@@ -195,11 +205,18 @@ def connect(
 
     with _client_lock:
         _throttler = throttler
+        _mode = str(cfg.get("mode") or "main").strip().lower()
+        _allow_control_commands = _mode != "test"
         broker_host = _normalize_broker_host(cfg.get("host", ""))
         port = int(cfg["port"])
         _configured_host = broker_host
         _configured_port = port
         _ask_topic = str(cfg.get("ask_topic") or _DEFAULT_ASK_TOPIC).strip()
+        pub_topic = str(cfg.get("topic") or "").strip()
+
+        if _mode == "test" and (not _ask_topic.startswith("test/") or (pub_topic and not pub_topic.startswith("test/"))):
+            logger.error("Refusing to start MQTT in test mode without 'test/' topic prefix")
+            return False
 
         desired_cid = str(cfg.get("client_id") or "").strip()
         if desired_cid and getattr(mqttc, "_client_id", b"").decode("utf-8", errors="ignore") != desired_cid:
@@ -265,6 +282,9 @@ def subscribe(topic: str) -> None:
 
 def publish(topic: str, message: str) -> bool:
     """Queue or publish a message without ever waiting for the broker."""
+    if _mode == "test" and not str(topic).startswith("test/"):
+        logger.error("Blocked non-test MQTT publish to %s in test mode", topic)
+        return False
     if not _connected:
         with _queue_lock:
             dropped = len(_publish_queue) == _publish_queue.maxlen

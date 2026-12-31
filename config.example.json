@@ -2,13 +2,16 @@
   "mysql": {
     "table": "lightbridge_electric_meters",
     "alerts_table": "lightbridge_alerts",
+    "test_table": "test_lightbridge_electric_meters",
+    "test_alerts_table": "test_lightbridge_electric_meters_alerts",
     "connect_timeout_seconds": 10,
     "read_timeout_seconds": 15,
     "write_timeout_seconds": 15,
     "pool_size": 3
   },
   "sqlite": {
-    "path": "data/lightbridge_electric_meters.db"
+    "path": "data/lightbridge_electric_meters.db",
+    "test_path": "data/lightbridge_electric_meters_test.db"
   },
   "intervals": {
     "collection_interval_seconds": 600,

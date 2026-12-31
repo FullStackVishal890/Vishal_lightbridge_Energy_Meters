@@ -25,8 +25,8 @@ def next_aligned_slot(now_dt: datetime, interval_seconds: float) -> datetime:
 
 
 def _handle_reset_meter_values(cfg: dict, controllers: list) -> None:
-    """Write GVL.resetMeterValues only if explicitly enabled in config."""
-    if not cfg["plc"]["enable_reset_meter_values"]:
+    """Write GVL.resetMeterValues only if explicitly enabled in config (never in test mode)."""
+    if cfg.get("mode") == "test" or not cfg["plc"]["enable_reset_meter_values"]:
         return
     dt = datetime.now(ZoneInfo(cfg["plc"]["timezone"]))
     should_reset = dt.minute in (6, 16, 26, 36, 46, 56) and dt.second < 30
@@ -59,7 +59,8 @@ def run() -> int:
 
     try:
         logger.info(
-            "Starting lightbridge_Energy_Meters (PLC->SQLite=%sm/%ss, SQLite->MySQL=%sm/%ss)",
+            "Starting lightbridge_Energy_Meters (mode=%s, PLC->SQLite=%sm/%ss, SQLite->MySQL=%sm/%ss)",
+            cfg["mode"],
             int(cfg["intervals"]["collection_interval_seconds"] // 60),
             int(cfg["intervals"]["collection_interval_seconds"]),
             int(cfg["intervals"]["sync_interval_seconds"] // 60),
@@ -67,13 +68,24 @@ def run() -> int:
             extra={"terminal": True},
         )
         logger.info(
-            "Config loaded | mysql_db=%s table=%s | mqtt_port=%s (tls=%s) | sqlite=%s | reset_meter_values=%s",
-            cfg["mysql"]["database"],
-            cfg["mysql"]["table"],
+            "MQTT config | mode=%s | broker=%s:%s | tls=%s | client_id=%s | pub_topic=%s | sub_topic=%s",
+            cfg["mode"],
+            cfg["mqtt"]["host"],
             cfg["mqtt"]["port"],
             cfg["mqtt"]["use_tls"],
+            cfg["mqtt"]["client_id"] or "<auto>",
+            cfg["mqtt"]["topic"],
+            cfg["mqtt"]["ask_topic"],
+            extra={"terminal": True},
+        )
+        logger.info(
+            "Config loaded | mode=%s | mysql_db=%s table=%s alerts_table=%s | sqlite=%s | reset_meter_values=%s",
+            cfg["mode"],
+            cfg["mysql"]["database"],
+            cfg["mysql"]["table"],
+            cfg["mysql"]["alerts_table"],
             cfg["sqlite"]["path"],
-            cfg["plc"]["enable_reset_meter_values"],
+            False if cfg["mode"] == "test" else cfg["plc"]["enable_reset_meter_values"],
             extra={"file_only": True},
         )
 
