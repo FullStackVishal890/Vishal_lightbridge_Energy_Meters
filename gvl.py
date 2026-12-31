@@ -2076,7 +2076,7 @@ parameter_list = [
                     },
                                           {
                         "id" : "em32",
-                        "name" : "Electric Meter 31",
+                        "name" : "Electric Meter 32",
                         "parameters" : [
                             {
                                 "PLCVariableName" : "electricMeter32TotalWatts",
