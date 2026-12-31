@@ -329,43 +329,6 @@ class SQLiteStore:
             finally:
                 conn.close()
 
-    def get_unsynced_plc_events(self, limit: int = 100) -> List[Dict[str, Any]]:
-        """Return plc_connection_events rows not yet synced to MySQL."""
-        with self._lock:
-            conn = self._connect()
-            try:
-                rows = conn.execute(
-                    """
-                    SELECT id, plc_identifier, plc_name, status, disconnected_time,
-                           reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
-                    FROM plc_connection_events
-                    WHERE mysql_synced = 0
-                    ORDER BY id ASC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
-                return [dict(r) for r in rows]
-            finally:
-                conn.close()
-
-    def mark_plc_events_mysql_synced(self, event_ids: List[int]) -> int:
-        """Mark plc_connection_events rows as synced to MySQL."""
-        if not event_ids:
-            return 0
-        placeholders = ",".join(["?"] * len(event_ids))
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    cur = conn.execute(
-                        f"UPDATE plc_connection_events SET mysql_synced = 1 WHERE id IN ({placeholders})",
-                        event_ids,
-                    )
-                    return cur.rowcount
-            finally:
-                conn.close()
-
     def delete_synced_ids(self, ids: List[int]) -> int:
         """Delete rows from meter_readings ONLY after MySQL commit & confirmation."""
         if not ids:
@@ -440,8 +403,10 @@ class SQLiteStore:
             finally:
                 conn.close()
 
-    def get_open_plc_event(self, plc_identifier: str) -> Optional[Dict[str, Any]]:
-        """Return the latest open (disconnected) event for plc_identifier, or None."""
+    def get_open_plc_event(
+        self, plc_identifier: str, plc_name: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Return the latest open (disconnected) event by plc_identifier, or fallback to plc_name."""
         with self._lock:
             conn = self._connect()
             try:
@@ -456,7 +421,52 @@ class SQLiteStore:
                     """,
                     (plc_identifier,),
                 ).fetchone()
+                if row is None and plc_name:
+                    row = conn.execute(
+                        """
+                        SELECT id, plc_identifier, plc_name, status, disconnected_time,
+                               reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
+                        FROM plc_connection_events
+                        WHERE plc_name = ? AND status = 'disconnected'
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (plc_name,),
+                    ).fetchone()
                 return dict(row) if row else None
+            finally:
+                conn.close()
+
+    def update_open_plc_identifier(
+        self, event_id: int, plc_identifier: str, plc_name: str
+    ) -> Optional[Dict[str, Any]]:
+        """Update plc_identifier/plc_name on an existing open event (e.g. after .env Net ID fix)."""
+        now_val = self.now_str()
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        UPDATE plc_connection_events
+                        SET plc_identifier = ?,
+                            plc_name = ?,
+                            mysql_synced = 0,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (plc_identifier, plc_name, now_val, event_id),
+                    )
+                    row = conn.execute(
+                        """
+                        SELECT id, plc_identifier, plc_name, status, disconnected_time,
+                               reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
+                        FROM plc_connection_events
+                        WHERE id = ?
+                        """,
+                        (event_id,),
+                    ).fetchone()
+                    return dict(row) if row else None
             finally:
                 conn.close()
 
@@ -514,7 +524,7 @@ class SQLiteStore:
         plc_name: str,
         reconnected_time: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Close the latest open disconnected event for plc_identifier and return it, or None."""
+        """Close the latest open disconnected event for plc_identifier (or plc_name fallback) and return it."""
         now_val = self.now_str()
         rec_time = reconnected_time or now_val
         with self._lock:
@@ -531,6 +541,17 @@ class SQLiteStore:
                         """,
                         (plc_identifier,),
                     ).fetchone()
+                    if not existing and plc_name:
+                        existing = conn.execute(
+                            """
+                            SELECT id
+                            FROM plc_connection_events
+                            WHERE plc_name = ? AND status = 'disconnected'
+                            ORDER BY id DESC
+                            LIMIT 1
+                            """,
+                            (plc_name,),
+                        ).fetchone()
                     if not existing:
                         return None
                     event_id = existing["id"]
@@ -538,13 +559,14 @@ class SQLiteStore:
                         """
                         UPDATE plc_connection_events
                         SET status = 'connected',
+                            plc_identifier = ?,
                             plc_name = ?,
                             reconnected_time = ?,
                             mysql_synced = 0,
                             updated_at = ?
                         WHERE id = ?
                         """,
-                        (plc_name, rec_time, now_val, event_id),
+                        (plc_identifier, plc_name, rec_time, now_val, event_id),
                     )
                     row = conn.execute(
                         """

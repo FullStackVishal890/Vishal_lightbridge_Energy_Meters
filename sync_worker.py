@@ -173,6 +173,7 @@ class SyncWorker:
                     disconnection_email_sent, reconnection_email_sent, updated_at
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON DUPLICATE KEY UPDATE
+                    plc_identifier = VALUES(plc_identifier),
                     plc_name = VALUES(plc_name),
                     status = VALUES(status),
                     reconnected_time = VALUES(reconnected_time),

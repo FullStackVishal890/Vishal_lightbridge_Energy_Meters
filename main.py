@@ -77,7 +77,7 @@ class PLCConnectionTracker:
             open_event: Optional[Dict[str, Any]] = None
             if self.sqlite_store is not None:
                 try:
-                    open_event = self.sqlite_store.get_open_plc_event(net_id)
+                    open_event = self.sqlite_store.get_open_plc_event(net_id, plc_name=plc_name)
                 except Exception as exc:
                     logger.error("DB read failed checking startup PLC state for %s: %s", plc_name, exc)
 
@@ -85,6 +85,17 @@ class PLCConnectionTracker:
                 state["status"] = "disconnected"
                 state["consecutive_failures"] = self.failure_threshold
                 if open_event is not None:
+                    if open_event.get("plc_identifier") != net_id and self.sqlite_store is not None:
+                        try:
+                            updated = self.sqlite_store.update_open_plc_identifier(
+                                open_event["id"], net_id, plc_name
+                            )
+                            if updated is not None:
+                                open_event = updated
+                                if self.on_event_updated is not None:
+                                    self.on_event_updated()
+                        except Exception as exc:
+                            logger.error("DB update failed updating PLC Net ID for %s: %s", plc_name, exc)
                     logger.info(
                         "Startup PLC state: %s (%s) is disconnected (open event id=%s, disconnection_email_sent=%s)",
                         plc_name,
