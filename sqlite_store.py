@@ -188,6 +188,21 @@ class SQLiteStore:
                         )
                         """
                     )
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS plc_connection_events (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            plc_identifier TEXT NOT NULL,
+                            plc_name TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            disconnected_time TEXT NOT NULL,
+                            reconnected_time TEXT,
+                            disconnection_email_sent INTEGER NOT NULL DEFAULT 0,
+                            reconnection_email_sent INTEGER NOT NULL DEFAULT 0,
+                            updated_at TEXT NOT NULL
+                        )
+                        """
+                    )
             finally:
                 conn.close()
 
@@ -376,5 +391,162 @@ class SQLiteStore:
             conn = self._connect()
             try:
                 return int(conn.execute("SELECT COUNT(*) FROM failed_records").fetchone()[0])
+            finally:
+                conn.close()
+
+    def get_open_plc_event(self, plc_identifier: str) -> Optional[Dict[str, Any]]:
+        """Return the latest open (disconnected) event for plc_identifier, or None."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT id, plc_identifier, plc_name, status, disconnected_time,
+                           reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
+                    FROM plc_connection_events
+                    WHERE plc_identifier = ? AND status = 'disconnected'
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (plc_identifier,),
+                ).fetchone()
+                return dict(row) if row else None
+            finally:
+                conn.close()
+
+    def record_plc_disconnect(
+        self,
+        plc_identifier: str,
+        plc_name: str,
+        disconnected_time: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Record a PLC disconnection event if one is not already open; return the event row."""
+        now_val = self.now_str()
+        disc_time = disconnected_time or now_val
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    existing = conn.execute(
+                        """
+                        SELECT id, plc_identifier, plc_name, status, disconnected_time,
+                               reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
+                        FROM plc_connection_events
+                        WHERE plc_identifier = ? AND status = 'disconnected'
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (plc_identifier,),
+                    ).fetchone()
+                    if existing:
+                        return dict(existing)
+                    cur = conn.execute(
+                        """
+                        INSERT INTO plc_connection_events (
+                            plc_identifier, plc_name, status, disconnected_time,
+                            reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
+                        ) VALUES (?, ?, 'disconnected', ?, NULL, 0, 0, ?)
+                        """,
+                        (plc_identifier, plc_name, disc_time, now_val),
+                    )
+                    row = conn.execute(
+                        """
+                        SELECT id, plc_identifier, plc_name, status, disconnected_time,
+                               reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
+                        FROM plc_connection_events
+                        WHERE id = ?
+                        """,
+                        (cur.lastrowid,),
+                    ).fetchone()
+                    return dict(row)
+            finally:
+                conn.close()
+
+    def record_plc_reconnect(
+        self,
+        plc_identifier: str,
+        plc_name: str,
+        reconnected_time: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Close the latest open disconnected event for plc_identifier and return it, or None."""
+        now_val = self.now_str()
+        rec_time = reconnected_time or now_val
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    existing = conn.execute(
+                        """
+                        SELECT id
+                        FROM plc_connection_events
+                        WHERE plc_identifier = ? AND status = 'disconnected'
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (plc_identifier,),
+                    ).fetchone()
+                    if not existing:
+                        return None
+                    event_id = existing["id"]
+                    conn.execute(
+                        """
+                        UPDATE plc_connection_events
+                        SET status = 'connected',
+                            plc_name = ?,
+                            reconnected_time = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (plc_name, rec_time, now_val, event_id),
+                    )
+                    row = conn.execute(
+                        """
+                        SELECT id, plc_identifier, plc_name, status, disconnected_time,
+                               reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
+                        FROM plc_connection_events
+                        WHERE id = ?
+                        """,
+                        (event_id,),
+                    ).fetchone()
+                    return dict(row) if row else None
+            finally:
+                conn.close()
+
+    def mark_plc_email_sent(self, event_id: int, kind: str) -> None:
+        """Mark disconnection_email_sent or reconnection_email_sent = 1 for an event."""
+        if kind == "disconnection":
+            col = "disconnection_email_sent"
+        elif kind == "reconnection":
+            col = "reconnection_email_sent"
+        else:
+            raise ValueError(f"Unknown email kind: {kind!r}")
+        now_val = self.now_str()
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        f"UPDATE plc_connection_events SET {col} = 1, updated_at = ? WHERE id = ?",
+                        (now_val, event_id),
+                    )
+            finally:
+                conn.close()
+
+    def get_pending_plc_email_events(self) -> List[Dict[str, Any]]:
+        """Return all events that still have unsent disconnection or reconnection emails."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, plc_identifier, plc_name, status, disconnected_time,
+                           reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
+                    FROM plc_connection_events
+                    WHERE disconnection_email_sent = 0
+                       OR (status = 'connected' AND reconnection_email_sent = 0)
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+                return [dict(r) for r in rows]
             finally:
                 conn.close()

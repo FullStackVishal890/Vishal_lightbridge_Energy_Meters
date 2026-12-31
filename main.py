@@ -6,9 +6,12 @@ import logging
 import signal
 import sys
 import threading
+import time
+from typing import Any, Dict, Optional
 from zoneinfo import ZoneInfo
 
 from config_loader import ConfigError, load_and_validate_config
+from email_service import EmailAlertManager, get_missing_email_keys
 from logger_setup import ErrorThrottler, setup_logging
 from sqlite_store import SQLiteStore, SingleInstanceError, SingleInstanceLock
 from sync_worker import SyncWorker
@@ -31,6 +34,192 @@ def _handle_reset_meter_values(cfg: dict, controllers: list) -> None:
     dt = datetime.now(ZoneInfo(cfg["plc"]["timezone"]))
     should_reset = dt.minute in (6, 16, 26, 36, 46, 56) and dt.second < 30
     plc.write_reset_meter_values(controllers, cfg["plc"]["controller_port"], should_reset)
+
+
+class PLCConnectionTracker:
+    """Tracks per-PLC connection state, consecutive failures, DB persistence, and email alerts."""
+
+    def __init__(
+        self,
+        controllers: list,
+        sqlite_store: Optional[SQLiteStore],
+        email_manager: EmailAlertManager,
+        failure_threshold: int = 3,
+        timezone_name: str = "Asia/Kolkata",
+    ):
+        self.sqlite_store = sqlite_store
+        self.email_manager = email_manager
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.tz = ZoneInfo(timezone_name)
+        self._states: Dict[str, Dict[str, Any]] = {}
+        for ctrl in controllers:
+            net_id = ctrl["controller_net_id"]
+            self._states[net_id] = {
+                "plc_identifier": net_id,
+                "plc_name": ctrl.get("controller_name", net_id),
+                "status": "connected",
+                "consecutive_failures": 0,
+                "in_mem_event": None,
+            }
+
+    def _now_str(self) -> str:
+        return datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
+
+    def reconcile_startup(self, startup_statuses: Dict[str, bool]) -> None:
+        """Reconcile startup PLC probe results with persisted DB events without duplicate emails."""
+        now_str = self._now_str()
+        for net_id, state in self._states.items():
+            plc_name = state["plc_name"]
+            is_connected = bool(startup_statuses.get(net_id, True))
+
+            open_event: Optional[Dict[str, Any]] = None
+            if self.sqlite_store is not None:
+                try:
+                    open_event = self.sqlite_store.get_open_plc_event(net_id)
+                except Exception as exc:
+                    logger.error("DB read failed checking startup PLC state for %s: %s", plc_name, exc)
+
+            if not is_connected:
+                state["status"] = "disconnected"
+                state["consecutive_failures"] = self.failure_threshold
+                if open_event is not None:
+                    logger.info(
+                        "Startup PLC state: %s (%s) is disconnected (open event id=%s, disconnection_email_sent=%s)",
+                        plc_name,
+                        net_id,
+                        open_event.get("id"),
+                        open_event.get("disconnection_email_sent"),
+                        extra={"file_only": True},
+                    )
+                    if not int(open_event.get("disconnection_email_sent") or 0):
+                        self.email_manager.dispatch_event(open_event)
+                else:
+                    event = self._record_disconnect(state, now_str)
+                    logger.warning(
+                        "PLC state change at startup: %s (%s) disconnected at %s",
+                        plc_name,
+                        net_id,
+                        now_str,
+                        extra={"terminal": True},
+                    )
+                    self.email_manager.dispatch_event(event)
+            else:
+                state["status"] = "connected"
+                state["consecutive_failures"] = 0
+                if open_event is not None:
+                    event = self._record_reconnect(state, now_str, fallback_event=open_event)
+                    logger.info(
+                        "PLC state change at startup: %s (%s) disconnected -> connected at %s",
+                        plc_name,
+                        net_id,
+                        now_str,
+                        extra={"terminal": True},
+                    )
+                    if event is not None:
+                        self.email_manager.dispatch_event(event)
+
+        self.email_manager.retry_pending_events()
+
+    def _record_disconnect(self, state: Dict[str, Any], now_str: str) -> Dict[str, Any]:
+        net_id = state["plc_identifier"]
+        plc_name = state["plc_name"]
+        event: Optional[Dict[str, Any]] = None
+        if self.sqlite_store is not None:
+            try:
+                event = self.sqlite_store.record_plc_disconnect(net_id, plc_name, disconnected_time=now_str)
+                logger.info(
+                    "DB recorded PLC disconnect: event id=%s (%s)",
+                    event.get("id"),
+                    plc_name,
+                    extra={"file_only": True},
+                )
+            except Exception as exc:
+                logger.error("DB write failed recording PLC disconnect for %s: %s", plc_name, exc)
+
+        if event is None:
+            event = {
+                "id": None,
+                "plc_identifier": net_id,
+                "plc_name": plc_name,
+                "status": "disconnected",
+                "disconnected_time": now_str,
+                "reconnected_time": None,
+                "disconnection_email_sent": 0,
+                "reconnection_email_sent": 0,
+            }
+            state["in_mem_event"] = event
+        else:
+            state["in_mem_event"] = None
+        return event
+
+    def _record_reconnect(
+        self,
+        state: Dict[str, Any],
+        now_str: str,
+        fallback_event: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        net_id = state["plc_identifier"]
+        plc_name = state["plc_name"]
+        event: Optional[Dict[str, Any]] = None
+        if self.sqlite_store is not None:
+            try:
+                event = self.sqlite_store.record_plc_reconnect(net_id, plc_name, reconnected_time=now_str)
+                if event is not None:
+                    logger.info(
+                        "DB recorded PLC reconnect: event id=%s (%s)",
+                        event.get("id"),
+                        plc_name,
+                        extra={"file_only": True},
+                    )
+            except Exception as exc:
+                logger.error("DB write failed recording PLC reconnect for %s: %s", plc_name, exc)
+
+        if event is None:
+            base = state.get("in_mem_event") or fallback_event
+            if base is not None:
+                event = dict(base)
+                event["status"] = "connected"
+                event["reconnected_time"] = now_str
+        state["in_mem_event"] = None
+        return event
+
+    def process_poll_results(self, poll_statuses: Dict[str, bool]) -> None:
+        """Update per-PLC connection state from a poll cycle and trigger DB/email updates."""
+        now_str = self._now_str()
+        for net_id, is_connected in poll_statuses.items():
+            state = self._states.get(net_id)
+            if state is None:
+                continue
+            plc_name = state["plc_name"]
+
+            if is_connected:
+                state["consecutive_failures"] = 0
+                if state["status"] == "disconnected":
+                    state["status"] = "connected"
+                    event = self._record_reconnect(state, now_str)
+                    logger.info(
+                        "PLC state change: %s (%s) disconnected -> connected at %s",
+                        plc_name,
+                        net_id,
+                        now_str,
+                        extra={"terminal": True},
+                    )
+                    if event is not None:
+                        self.email_manager.dispatch_event(event)
+            else:
+                state["consecutive_failures"] += 1
+                if state["status"] == "connected" and state["consecutive_failures"] >= self.failure_threshold:
+                    state["status"] = "disconnected"
+                    event = self._record_disconnect(state, now_str)
+                    logger.warning(
+                        "PLC state change: %s (%s) connected -> disconnected at %s (consecutive_failures=%d)",
+                        plc_name,
+                        net_id,
+                        now_str,
+                        state["consecutive_failures"],
+                        extra={"terminal": True},
+                    )
+                    self.email_manager.dispatch_event(event)
 
 
 def run() -> int:
@@ -92,6 +281,23 @@ def run() -> int:
         gvl.controller_port = cfg["plc"]["controller_port"]
         gvl.mqtt_broker_details = cfg["mqtt"]
 
+        missing_email_keys = get_missing_email_keys(cfg.get("email"))
+        if missing_email_keys:
+            logger.warning(
+                "Email config missing key(s): %s (email alerts will stay pending until configured)",
+                ", ".join(missing_email_keys),
+                extra={"terminal": True},
+            )
+        else:
+            logger.info(
+                "Email config loaded | url=%s | recipients=%d | timeout=%ss | max_retries=%d",
+                cfg["email"]["url"],
+                len(cfg["email"]["recipients"]),
+                cfg["email"]["timeout_seconds"],
+                cfg["email"]["max_retries"],
+                extra={"file_only": True},
+            )
+
         def _signal_handler(signum, _frame):
             logger.info("Received signal %s; initiating clean shutdown...", signum, extra={"file_only": True})
             stop_event.set()
@@ -122,8 +328,24 @@ def run() -> int:
         )
         sync_worker.start()
 
+        email_manager = EmailAlertManager(
+            email_cfg=cfg["email"],
+            sqlite_store=sqlite_store,
+            stop_event=stop_event,
+        )
+        plc_tracker = PLCConnectionTracker(
+            controllers=gvl.parameter_list[0]["controllers"],
+            sqlite_store=sqlite_store,
+            email_manager=email_manager,
+            failure_threshold=cfg["plc"]["disconnect_failure_threshold"],
+            timezone_name=cfg["plc"]["timezone"],
+        )
+
         # Non-blocking startup checks for PLC and MQTT
-        plc.check_controller_availability(timeout_seconds=cfg["intervals"]["plc_read_timeout_seconds"])
+        startup_statuses = plc.check_controllers_status(
+            timeout_seconds=cfg["intervals"]["plc_read_timeout_seconds"]
+        )
+        plc_tracker.reconcile_startup(startup_statuses)
         mqtt.connect(cfg["mqtt"], throttler=throttler)
 
         tz = ZoneInfo(cfg["plc"]["timezone"])
@@ -133,6 +355,8 @@ def run() -> int:
         poll_timeout = cfg["intervals"]["plc_poll_timeout_seconds"]
         cycle_timeout = cfg["intervals"]["plc_cycle_timeout_seconds"]
         ads_batch_size = cfg["intervals"]["plc_ads_batch_size"]
+        email_retry_interval = cfg["email"]["retry_interval_seconds"]
+        last_email_retry = time.monotonic()
 
         next_slot_dt = next_aligned_slot(datetime.now(tz), collection_interval)
         logger.info(
@@ -151,6 +375,7 @@ def run() -> int:
                 controllers = device_type["controllers"]
                 slot_str = next_slot_dt.strftime("%Y-%m-%d %H:%M:%S") if collection_due else now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
+                ctrl_statuses: Dict[str, bool] = {}
                 db_readings, mqtt_items, failed_ctrls = plc.poll_controllers(
                     controllers=controllers,
                     port=cfg["plc"]["controller_port"],
@@ -161,7 +386,9 @@ def run() -> int:
                     cycle_timeout_seconds=cycle_timeout,
                     ads_batch_size=ads_batch_size,
                     cycle_dt=slot_str,
+                    controller_statuses_out=ctrl_statuses,
                 )
+                plc_tracker.process_poll_results(ctrl_statuses)
 
                 if db_readings:
                     logger.info(
@@ -227,6 +454,10 @@ def run() -> int:
                             args=(1, f"PLC collection failed: {failed_ctrls} controller(s) unavailable"),
                             daemon=True,
                         ).start()
+
+            if (time.monotonic() - last_email_retry) >= email_retry_interval:
+                last_email_retry = time.monotonic()
+                email_manager.retry_pending_events()
 
             _handle_reset_meter_values(cfg, gvl.parameter_list[0]["controllers"])
             stop_event.wait(timeout=loop_sleep)

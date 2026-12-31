@@ -24,11 +24,12 @@ def _is_valid_numeric(val: Any) -> bool:
     return math.isfinite(float(val))
 
 
-def check_controller_availability(timeout_seconds: float = 2.0) -> bool:
-    """Probe controllers once with a bounded timeout (non-blocking startup check)."""
+def check_controllers_status(timeout_seconds: float = 2.0) -> Dict[str, bool]:
+    """Probe controllers once with a bounded timeout and return {net_id: connected}."""
     controllers = gvl.parameter_list[0]["controllers"]
     connected = 0
     unavailable = []
+    statuses: Dict[str, bool] = {}
     for controller in controllers:
         net_id = controller["controller_net_id"]
         name = controller.get("controller_name", net_id)
@@ -41,9 +42,11 @@ def check_controller_availability(timeout_seconds: float = 2.0) -> bool:
             available = conn.read_by_name("GVL.controller_available", pyads.PLCTYPE_BOOL)
             logger.info("Controller %s available=%s", name, available, extra={"file_only": True})
             connected += 1
+            statuses[net_id] = True
         except Exception as exc:
             logger.warning("Controller %s unavailable at startup: %s", name, exc, extra={"file_only": True})
             unavailable.append(name)
+            statuses[net_id] = False
         finally:
             if conn is not None:
                 try:
@@ -67,7 +70,13 @@ def check_controller_availability(timeout_seconds: float = 2.0) -> bool:
             total,
             extra={"terminal": True},
         )
-    return not unavailable
+    return statuses
+
+
+def check_controller_availability(timeout_seconds: float = 2.0) -> bool:
+    """Probe controllers once with a bounded timeout (non-blocking startup check)."""
+    statuses = check_controllers_status(timeout_seconds=timeout_seconds)
+    return all(statuses.values())
 
 
 def _read_controller_batch(
@@ -115,6 +124,7 @@ def poll_controllers(
     cycle_timeout_seconds: float = 30.0,
     ads_batch_size: int = 100,
     cycle_dt: Optional[str] = None,
+    controller_statuses_out: Optional[Dict[str, bool]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
     """Read all meters from all controllers using ADS batch reads with per-read/controller/cycle timeouts.
 
@@ -127,9 +137,12 @@ def poll_controllers(
         cycle_dt = datetime.now(ZoneInfo(timezone_name)).strftime("%Y-%m-%d %H:%M:%S")
     cycle_start = time.monotonic()
 
-    for controller in controllers:
+    for idx, controller in enumerate(controllers):
         if (time.monotonic() - cycle_start) >= cycle_timeout_seconds:
             failed_controllers += 1
+            if controller_statuses_out is not None:
+                for rem_ctrl in controllers[idx:]:
+                    controller_statuses_out[rem_ctrl["controller_net_id"]] = False
             msg = f"PLC cycle timeout ({cycle_timeout_seconds}s) exceeded before polling {controller.get('controller_name', '')}"
             if throttler:
                 throttler.log_error(logger, "plc_cycle_timeout", msg)
@@ -152,6 +165,8 @@ def poll_controllers(
                 throttler.clear(logger, ctrl_key, f"PLC controller {ctrl_name} reconnected")
         except Exception as exc:
             failed_controllers += 1
+            if controller_statuses_out is not None:
+                controller_statuses_out[net_id] = False
             msg = f"Failed to connect to PLC controller {ctrl_name} (port={port}): {exc}"
             if throttler:
                 throttler.log_error(logger, ctrl_key, msg)
@@ -165,6 +180,7 @@ def poll_controllers(
             continue
 
         items = controller.get("items", [])
+        ctrl_timed_out = False
         try:
             batch_results: Optional[Dict[str, Any]] = None
             try:
@@ -177,6 +193,9 @@ def poll_controllers(
                 )
             except TimeoutError as exc:
                 failed_controllers += 1
+                ctrl_timed_out = True
+                if controller_statuses_out is not None:
+                    controller_statuses_out[net_id] = False
                 msg = f"Polling timeout ({poll_timeout_seconds}s) exceeded for controller {ctrl_name}: {exc}"
                 if throttler:
                     throttler.log_error(logger, f"{ctrl_key}_timeout", msg)
@@ -197,6 +216,7 @@ def poll_controllers(
                     time.monotonic() - cycle_start
                 ) >= cycle_timeout_seconds:
                     failed_controllers += 1
+                    ctrl_timed_out = True
                     msg = f"Polling timeout exceeded for controller {ctrl_name}"
                     if throttler:
                         throttler.log_error(logger, f"{ctrl_key}_timeout", msg)
@@ -247,6 +267,9 @@ def poll_controllers(
                 mqtt_items.append(mqtt_item_data)
                 if meter_ok:
                     db_readings.append(row_data)
+
+            if controller_statuses_out is not None:
+                controller_statuses_out[net_id] = not ctrl_timed_out
 
             ctrl_elapsed_ms = (time.monotonic() - ctrl_start) * 1000.0
             logger.info(

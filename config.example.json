@@ -31,6 +31,7 @@
     "controller_port": 851,
     "enable_reset_meter_values": false,
     "timezone": "Asia/Kolkata",
+    "disconnect_failure_threshold": 3,
     "controllers": {
       "ELECTRIC-PANEL-ROOM-CX": {
         "net_id_env": "PLC_NET_ID_ELECTRIC_PANEL_ROOM"
@@ -52,5 +53,15 @@
     "max_bytes": 5242880,
     "backup_count": 5,
     "error_cooldown_seconds": 300
+  },
+  "email": {
+    "url": "",
+    "username": "",
+    "password": "",
+    "recipients": [],
+    "timeout_seconds": 15,
+    "max_retries": 3,
+    "retry_delay_seconds": 2,
+    "retry_interval_seconds": 60
   }
 }

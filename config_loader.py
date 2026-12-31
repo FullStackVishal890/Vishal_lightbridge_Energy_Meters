@@ -335,6 +335,9 @@ def load_and_validate_config(
         errors.append("config.json: plc.controller_port must be a positive integer")
     if not isinstance(plc_cfg.get("enable_reset_meter_values"), bool):
         errors.append("config.json: plc.enable_reset_meter_values must be a boolean")
+    disconnect_failure_threshold = plc_cfg.get("disconnect_failure_threshold", 3)
+    if not isinstance(disconnect_failure_threshold, int) or isinstance(disconnect_failure_threshold, bool) or disconnect_failure_threshold < 1:
+        errors.append("config.json: plc.disconnect_failure_threshold must be a positive integer")
     tz_name = plc_cfg.get("timezone", "Asia/Kolkata")
     if not isinstance(tz_name, str) or not tz_name.strip():
         errors.append(f"config.json: plc.timezone {tz_name!r} is not a valid IANA timezone")
@@ -385,6 +388,51 @@ def load_and_validate_config(
         errors.append("config.json: logging.backup_count must be >= 1")
     if not isinstance(log_cfg.get("error_cooldown_seconds"), (int, float)) or log_cfg["error_cooldown_seconds"] < 0:
         errors.append("config.json: logging.error_cooldown_seconds must be >= 0")
+
+    # Load email section (missing credentials/URL/recipients must NOT crash the app)
+    raw_email = raw_cfg.get("email")
+    if raw_email is None:
+        email_cfg: Dict[str, Any] = {}
+    elif not isinstance(raw_email, dict):
+        errors.append("config.json: email must be an object when provided")
+        email_cfg = {}
+    else:
+        email_cfg = raw_email
+
+    def _clean_email_str(val: Any) -> str:
+        if val is None:
+            return ""
+        s = str(val).strip()
+        return "" if s in _PLACEHOLDER_VALUES else s
+
+    email_url = _clean_email_str(env_vals.get("EMAIL_URL")) or _clean_email_str(email_cfg.get("url"))
+    email_username = _clean_email_str(env_vals.get("EMAIL_USERNAME")) or _clean_email_str(email_cfg.get("username"))
+    email_password = _clean_email_str(env_vals.get("EMAIL_PASSWORD")) or _clean_email_str(email_cfg.get("password"))
+
+    raw_recipients = email_cfg.get("recipients", [])
+    email_recipients: list = []
+    if isinstance(raw_recipients, str):
+        email_recipients = [r.strip() for r in raw_recipients.split(",") if r.strip()]
+    elif isinstance(raw_recipients, list):
+        email_recipients = [str(r).strip() for r in raw_recipients if str(r).strip()]
+    elif raw_recipients is not None:
+        errors.append("config.json: email.recipients must be a list or comma-separated string")
+
+    email_timeout = email_cfg.get("timeout_seconds", 15)
+    if not isinstance(email_timeout, (int, float)) or isinstance(email_timeout, bool) or email_timeout <= 0:
+        errors.append("config.json: email.timeout_seconds must be > 0")
+
+    email_max_retries = email_cfg.get("max_retries", 3)
+    if not isinstance(email_max_retries, int) or isinstance(email_max_retries, bool) or email_max_retries < 1:
+        errors.append("config.json: email.max_retries must be a positive integer")
+
+    email_retry_delay = email_cfg.get("retry_delay_seconds", 2)
+    if not isinstance(email_retry_delay, (int, float)) or isinstance(email_retry_delay, bool) or email_retry_delay < 0:
+        errors.append("config.json: email.retry_delay_seconds must be >= 0")
+
+    email_retry_interval = email_cfg.get("retry_interval_seconds", 60)
+    if not isinstance(email_retry_interval, (int, float)) or isinstance(email_retry_interval, bool) or email_retry_interval <= 0:
+        errors.append("config.json: email.retry_interval_seconds must be > 0")
 
     if errors:
         raise ConfigError("Configuration validation failed:\n  - " + "\n  - ".join(errors))
@@ -441,6 +489,7 @@ def load_and_validate_config(
             "controller_port": int(plc_cfg["controller_port"]),
             "enable_reset_meter_values": bool(plc_cfg["enable_reset_meter_values"]),
             "timezone": tz_name,
+            "disconnect_failure_threshold": int(disconnect_failure_threshold),
             "controllers": controllers_net_ids,
         },
         "logging": {
@@ -449,5 +498,15 @@ def load_and_validate_config(
             "max_bytes": int(log_cfg["max_bytes"]),
             "backup_count": int(log_cfg["backup_count"]),
             "error_cooldown_seconds": float(log_cfg["error_cooldown_seconds"]),
+        },
+        "email": {
+            "url": email_url,
+            "username": email_username,
+            "password": email_password,
+            "recipients": email_recipients,
+            "timeout_seconds": float(email_timeout),
+            "max_retries": int(email_max_retries),
+            "retry_delay_seconds": float(email_retry_delay),
+            "retry_interval_seconds": float(email_retry_interval),
         },
     }
