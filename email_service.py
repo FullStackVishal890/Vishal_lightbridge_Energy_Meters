@@ -130,49 +130,58 @@ def format_downtime(disconnected_time: str, reconnected_time: str) -> str:
 
 
 def build_plc_email_content(event: Dict[str, Any], kind: str) -> Tuple[str, str]:
-    """Build (subject, html_body) for a PLC disconnection or reconnection event."""
+    """Build (subject, html_body) using the Octopus HTML card layout for PLC connection events."""
     plc_name = str(event.get("plc_name") or "Unknown PLC")
     plc_id = str(event.get("plc_identifier") or "Unknown")
     disc_time = str(event.get("disconnected_time") or "")
     rec_time = str(event.get("reconnected_time") or "")
 
-    esc_name = html.escape(plc_name)
-    esc_id = html.escape(plc_id)
+    esc_name = html.escape(plc_name, quote=True)
+    esc_id = html.escape(plc_id, quote=True)
+    esc_disc = html.escape(disc_time, quote=True)
 
     if kind == "disconnection":
         subject = f"[ALERT] PLC Disconnected: {plc_name} ({plc_id})"
-        body = (
-            "<html><body>"
-            "<h3>PLC Disconnection Alert</h3>"
-            "<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;'>"
-            f"<tr><td><b>PLC Name</b></td><td>{esc_name}</td></tr>"
-            f"<tr><td><b>IP / Identifier</b></td><td>{esc_id}</td></tr>"
-            "<tr><td><b>Status</b></td><td style='color:#c0392b;'><b>DISCONNECTED</b></td></tr>"
-            f"<tr><td><b>Event Time</b></td><td>{html.escape(disc_time)}</td></tr>"
-            "</table>"
-            "</body></html>"
+        header_title = "PLC Communication Alert"
+        banner_text = f"PLC {esc_name} ({esc_id}) has disconnected."
+        detail_rows = (
+            f"<tr><td><strong>PLC Name</strong></td><td>{esc_name}</td></tr>"
+            f"<tr><td><strong>IP / Identifier</strong></td><td>{esc_id}</td></tr>"
+            "<tr><td><strong>Status</strong></td><td>DISCONNECTED</td></tr>"
+            f"<tr><td><strong>Event Time</strong></td><td>{esc_disc}</td></tr>"
         )
-        return subject, body
-
-    if kind == "reconnection":
+    elif kind == "reconnection":
         downtime = format_downtime(disc_time, rec_time)
+        esc_rec = html.escape(rec_time, quote=True)
+        esc_downtime = html.escape(downtime, quote=True)
         subject = f"[RESOLVED] PLC Reconnected: {plc_name} ({plc_id})"
-        body = (
-            "<html><body>"
-            "<h3>PLC Reconnection Notice</h3>"
-            "<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;'>"
-            f"<tr><td><b>PLC Name</b></td><td>{esc_name}</td></tr>"
-            f"<tr><td><b>IP / Identifier</b></td><td>{esc_id}</td></tr>"
-            "<tr><td><b>Status</b></td><td style='color:#27ae60;'><b>RECONNECTED</b></td></tr>"
-            f"<tr><td><b>Disconnected Time</b></td><td>{html.escape(disc_time)}</td></tr>"
-            f"<tr><td><b>Reconnected Time</b></td><td>{html.escape(rec_time)}</td></tr>"
-            f"<tr><td><b>Downtime Duration</b></td><td>{html.escape(downtime)}</td></tr>"
-            "</table>"
-            "</body></html>"
+        header_title = "PLC Communication Restored"
+        banner_text = f"PLC {esc_name} ({esc_id}) has reconnected."
+        detail_rows = (
+            f"<tr><td><strong>PLC Name</strong></td><td>{esc_name}</td></tr>"
+            f"<tr><td><strong>IP / Identifier</strong></td><td>{esc_id}</td></tr>"
+            "<tr><td><strong>Status</strong></td><td>RECONNECTED</td></tr>"
+            f"<tr><td><strong>Disconnected Time</strong></td><td>{esc_disc}</td></tr>"
+            f"<tr><td><strong>Reconnected Time</strong></td><td>{esc_rec}</td></tr>"
+            f"<tr><td><strong>Downtime Duration</strong></td><td>{esc_downtime}</td></tr>"
         )
-        return subject, body
+    else:
+        raise ValueError(f"Unsupported email kind: {kind!r}")
 
-    raise ValueError(f"Unsupported email kind: {kind!r}")
+    body = (
+        "<html><head><meta charset='utf-8'></head><body>"
+        "<table id='octopus-table' border='1' bordercolor='#fff' cellspacing='0' cellpadding='15' style='border-radius:15px'>"
+        f"<tr style='background-color:black;color:#fff' class='tableheader'><th colspan='2'>{header_title}</th></tr>"
+        f"<tr><td colspan='2' style='background-color:orange;color:#fff'><b>{banner_text}</b></td></tr>"
+        f"{detail_rows}"
+        "</table>"
+        "<br/><br/><img id='kidsImg' style='width:300px;height:auto;align:center;' src='https://www.octopus-automation.com/apps/eqi/images/kids.png'/>"
+        "&nbsp; &nbsp; <img id='logoImg' src='https://www.octopus-automation.com/apps/eqi/images/octopus-logo-dark-hoh.png' style='width:150px;height:auto;align:center;'/>"
+        "<h5>'CLEANER ENVIRONMENT FOR FUTURE GENERATIONS'</h5>"
+        "<span class='smallText lighText' style='font-size:.9em;color:grey;'>This is an automated email from the Octopus system. Please do not reply to this email.</span>"
+        "</body></html>"
+    )
+    return subject, body
 
 
 class EmailAlertManager:
