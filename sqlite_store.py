@@ -26,27 +26,55 @@ class SingleInstanceLock:
         self.lock_path = f"{db_path}.lock"
         self._fp = None
 
+    @staticmethod
+    def _read_holder_info(fp) -> Optional[Dict[str, Any]]:
+        """Read PID and start time stored after the 1-byte lock marker at offset 0."""
+        try:
+            fp.seek(1)
+            raw = fp.read().decode("utf-8", errors="replace").strip()
+            if not raw:
+                return None
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+        return None
+
     def acquire(self) -> None:
         parent = os.path.dirname(self.lock_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        fp = open(self.lock_path, "a+", encoding="utf-8")
+        # Open without O_APPEND so byte-0 locking and offset-1 metadata reads/writes
+        # work consistently on Windows (mandatory byte-range lock on byte 0 only).
+        fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        fp = os.fdopen(fd, "r+b", buffering=0)
         try:
             if os.name == "nt":
                 fp.seek(0)
                 msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+            payload = json.dumps({"pid": os.getpid(), "started_at": started_at}).encode("utf-8")
             fp.seek(0)
-            fp.truncate()
-            fp.write(str(os.getpid()))
+            fp.truncate(0)
+            fp.write(b"\n" + payload)
             fp.flush()
             self._fp = fp
         except OSError as exc:
+            holder = self._read_holder_info(fp)
             fp.close()
-            raise SingleInstanceError(
-                f"Another instance is already running (lock held on {self.lock_path})"
-            ) from exc
+            if holder and "pid" in holder:
+                pid = holder.get("pid")
+                started = holder.get("started_at", "unknown")
+                msg = (
+                    f"Another instance is already running "
+                    f"(PID {pid}, started {started}; lock held on {self.lock_path})"
+                )
+            else:
+                msg = f"Another instance is already running (lock held on {self.lock_path})"
+            raise SingleInstanceError(msg) from exc
 
     def release(self) -> None:
         if self._fp is None:
