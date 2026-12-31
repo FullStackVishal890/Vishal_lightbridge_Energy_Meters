@@ -119,8 +119,16 @@ class SyncWorker:
         cursor = conn.cursor()
         try:
             ts = dt_str or datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
-            sql = f"INSERT INTO {alerts_table} (dt, type, message, ack) VALUES (%s, %s, %s, %s)"
-            cursor.execute(sql, (ts, int(alert_type), str(message)[:300], 0))
+            if alerts_table == self.mysql_cfg["table"]:
+                sql = (
+                    f"INSERT INTO {alerts_table} "
+                    "(record_type, dt, alert_type, alert_message, alert_ack, updated_at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s)"
+                )
+                cursor.execute(sql, ("alert", ts, int(alert_type), str(message)[:300], 0, ts))
+            else:
+                sql = f"INSERT INTO {alerts_table} (dt, type, message, ack) VALUES (%s, %s, %s, %s)"
+                cursor.execute(sql, (ts, int(alert_type), str(message)[:300], 0))
             conn.commit()
         finally:
             cursor.close()
@@ -149,54 +157,101 @@ class SyncWorker:
 
         cursor = conn.cursor()
         try:
-            cursor.execute(
-                f"""
-                CREATE TABLE IF NOT EXISTS {table} (
-                    id INT AUTO_INCREMENT PRIMARY KEY,
-                    sqlite_event_id INT NOT NULL,
-                    plc_identifier VARCHAR(64) NOT NULL,
-                    plc_name VARCHAR(128) NOT NULL,
-                    status VARCHAR(32) NOT NULL,
-                    disconnected_time DATETIME NOT NULL,
-                    reconnected_time DATETIME NULL,
-                    disconnection_email_sent TINYINT(1) NOT NULL DEFAULT 0,
-                    reconnection_email_sent TINYINT(1) NOT NULL DEFAULT 0,
-                    updated_at DATETIME NOT NULL,
-                    UNIQUE KEY uniq_sqlite_event_id (sqlite_event_id)
+            if table == self.mysql_cfg["table"]:
+                for ev in events:
+                    plc_id = str(ev["plc_identifier"])
+                    plc_name = str(ev["plc_name"])
+                    status = str(ev["status"])
+                    disc_time = ev["disconnected_time"]
+                    reconn_time = ev.get("reconnected_time")
+                    disc_email = int(ev.get("disconnection_email_sent") or 0)
+                    reconn_email = int(ev.get("reconnection_email_sent") or 0)
+                    updated_at = ev["updated_at"]
+
+                    cursor.execute(
+                        f"SELECT id FROM {table} "
+                        "WHERE record_type = 'plc_event' AND plc_identifier = %s AND disconnected_time = %s "
+                        "LIMIT 1",
+                        (plc_id, disc_time),
+                    )
+                    existing_row = cursor.fetchone()
+                    if existing_row:
+                        cursor.execute(
+                            f"UPDATE {table} SET "
+                            "plc_name = %s, plc_status = %s, reconnected_time = %s, "
+                            "disconnection_email_sent = %s, reconnection_email_sent = %s, updated_at = %s "
+                            "WHERE id = %s",
+                            (plc_name, status, reconn_time, disc_email, reconn_email, updated_at, existing_row[0]),
+                        )
+                    else:
+                        cursor.execute(
+                            f"INSERT INTO {table} ("
+                            "record_type, plc_identifier, plc_name, plc_status, "
+                            "disconnected_time, reconnected_time, "
+                            "disconnection_email_sent, reconnection_email_sent, updated_at"
+                            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                            (
+                                "plc_event",
+                                plc_id,
+                                plc_name,
+                                status,
+                                disc_time,
+                                reconn_time,
+                                disc_email,
+                                reconn_email,
+                                updated_at,
+                            ),
+                        )
+                conn.commit()
+            else:
+                cursor.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS {table} (
+                        id INT AUTO_INCREMENT PRIMARY KEY,
+                        sqlite_event_id INT NOT NULL,
+                        plc_identifier VARCHAR(64) NOT NULL,
+                        plc_name VARCHAR(128) NOT NULL,
+                        status VARCHAR(32) NOT NULL,
+                        disconnected_time DATETIME NOT NULL,
+                        reconnected_time DATETIME NULL,
+                        disconnection_email_sent TINYINT(1) NOT NULL DEFAULT 0,
+                        reconnection_email_sent TINYINT(1) NOT NULL DEFAULT 0,
+                        updated_at DATETIME NOT NULL,
+                        UNIQUE KEY uniq_sqlite_event_id (sqlite_event_id)
+                    )
+                    """
                 )
+                upsert_sql = f"""
+                    INSERT INTO {table} (
+                        sqlite_event_id, plc_identifier, plc_name, status,
+                        disconnected_time, reconnected_time,
+                        disconnection_email_sent, reconnection_email_sent, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        plc_identifier = VALUES(plc_identifier),
+                        plc_name = VALUES(plc_name),
+                        status = VALUES(status),
+                        reconnected_time = VALUES(reconnected_time),
+                        disconnection_email_sent = VALUES(disconnection_email_sent),
+                        reconnection_email_sent = VALUES(reconnection_email_sent),
+                        updated_at = VALUES(updated_at)
                 """
-            )
-            upsert_sql = f"""
-                INSERT INTO {table} (
-                    sqlite_event_id, plc_identifier, plc_name, status,
-                    disconnected_time, reconnected_time,
-                    disconnection_email_sent, reconnection_email_sent, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON DUPLICATE KEY UPDATE
-                    plc_identifier = VALUES(plc_identifier),
-                    plc_name = VALUES(plc_name),
-                    status = VALUES(status),
-                    reconnected_time = VALUES(reconnected_time),
-                    disconnection_email_sent = VALUES(disconnection_email_sent),
-                    reconnection_email_sent = VALUES(reconnection_email_sent),
-                    updated_at = VALUES(updated_at)
-            """
-            params = [
-                (
-                    int(ev["id"]),
-                    str(ev["plc_identifier"]),
-                    str(ev["plc_name"]),
-                    str(ev["status"]),
-                    ev["disconnected_time"],
-                    ev.get("reconnected_time"),
-                    int(ev.get("disconnection_email_sent") or 0),
-                    int(ev.get("reconnection_email_sent") or 0),
-                    ev["updated_at"],
-                )
-                for ev in events
-            ]
-            cursor.executemany(upsert_sql, params)
-            conn.commit()
+                params = [
+                    (
+                        int(ev["id"]),
+                        str(ev["plc_identifier"]),
+                        str(ev["plc_name"]),
+                        str(ev["status"]),
+                        ev["disconnected_time"],
+                        ev.get("reconnected_time"),
+                        int(ev.get("disconnection_email_sent") or 0),
+                        int(ev.get("reconnection_email_sent") or 0),
+                        ev["updated_at"],
+                    )
+                    for ev in events
+                ]
+                cursor.executemany(upsert_sql, params)
+                conn.commit()
             synced_ids = [int(ev["id"]) for ev in events]
             self.sqlite_store.mark_plc_events_mysql_synced(synced_ids)
             logger.info(
