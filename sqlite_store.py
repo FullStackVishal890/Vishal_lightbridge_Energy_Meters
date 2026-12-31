@@ -199,10 +199,19 @@ class SQLiteStore:
                             reconnected_time TEXT,
                             disconnection_email_sent INTEGER NOT NULL DEFAULT 0,
                             reconnection_email_sent INTEGER NOT NULL DEFAULT 0,
+                            mysql_synced INTEGER NOT NULL DEFAULT 0,
                             updated_at TEXT NOT NULL
                         )
                         """
                     )
+                    cols = {
+                        r[1]
+                        for r in conn.execute("PRAGMA table_info(plc_connection_events)").fetchall()
+                    }
+                    if "mysql_synced" not in cols:
+                        conn.execute(
+                            "ALTER TABLE plc_connection_events ADD COLUMN mysql_synced INTEGER NOT NULL DEFAULT 0"
+                        )
             finally:
                 conn.close()
 
@@ -317,6 +326,43 @@ class SQLiteStore:
                     (limit,),
                 ).fetchall()
                 return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def get_unsynced_plc_events(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Return plc_connection_events rows not yet synced to MySQL."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, plc_identifier, plc_name, status, disconnected_time,
+                           reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
+                    FROM plc_connection_events
+                    WHERE mysql_synced = 0
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def mark_plc_events_mysql_synced(self, event_ids: List[int]) -> int:
+        """Mark plc_connection_events rows as synced to MySQL."""
+        if not event_ids:
+            return 0
+        placeholders = ",".join(["?"] * len(event_ids))
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        f"UPDATE plc_connection_events SET mysql_synced = 1 WHERE id IN ({placeholders})",
+                        event_ids,
+                    )
+                    return cur.rowcount
             finally:
                 conn.close()
 
@@ -494,6 +540,7 @@ class SQLiteStore:
                         SET status = 'connected',
                             plc_name = ?,
                             reconnected_time = ?,
+                            mysql_synced = 0,
                             updated_at = ?
                         WHERE id = ?
                         """,
@@ -526,7 +573,7 @@ class SQLiteStore:
             try:
                 with conn:
                     conn.execute(
-                        f"UPDATE plc_connection_events SET {col} = 1, updated_at = ? WHERE id = ?",
+                        f"UPDATE plc_connection_events SET {col} = 1, mysql_synced = 0, updated_at = ? WHERE id = ?",
                         (now_val, event_id),
                     )
             finally:
@@ -548,5 +595,42 @@ class SQLiteStore:
                     """
                 ).fetchall()
                 return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def get_unsynced_plc_events(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Return plc_connection_events rows not yet synced to MySQL."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, plc_identifier, plc_name, status, disconnected_time,
+                           reconnected_time, disconnection_email_sent, reconnection_email_sent, updated_at
+                    FROM plc_connection_events
+                    WHERE mysql_synced = 0
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                conn.close()
+
+    def mark_plc_events_mysql_synced(self, event_ids: List[int]) -> int:
+        """Mark plc_connection_events rows as synced to MySQL."""
+        if not event_ids:
+            return 0
+        placeholders = ",".join(["?"] * len(event_ids))
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        f"UPDATE plc_connection_events SET mysql_synced = 1 WHERE id IN ({placeholders})",
+                        event_ids,
+                    )
+                    return cur.rowcount
             finally:
                 conn.close()

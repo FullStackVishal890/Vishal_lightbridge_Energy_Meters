@@ -4,6 +4,8 @@
     "alerts_table": "lightbridge_alerts",
     "test_table": "test_lightbridge_electric_meters",
     "test_alerts_table": "test_lightbridge_electric_meters_alerts",
+    "plc_events_table": "lightbridge_plc_connection_events",
+    "test_plc_events_table": "test_lightbridge_plc_connection_events",
     "connect_timeout_seconds": 10,
     "read_timeout_seconds": 15,
     "write_timeout_seconds": 15,

@@ -75,6 +75,7 @@ class SyncWorker:
         self.stop_event = stop_event
         self._thread: Optional[threading.Thread] = None
         self._sync_lock = threading.Lock()
+        self._plc_events_lock = threading.Lock()
         self._pool = get_mysql_pool(mysql_cfg)
 
     def start(self) -> None:
@@ -137,10 +138,103 @@ class SyncWorker:
             logger.warning("Failed to record alert to %s: %s", alerts_table, exc, extra={"file_only": True})
             return False
 
+    def _sync_plc_events_on_conn(self, conn: Any) -> int:
+        """Create plc_events_table if needed and upsert unsynced SQLite PLC events to MySQL."""
+        table = self.mysql_cfg.get("plc_events_table")
+        if not table:
+            return 0
+        events = self.sqlite_store.get_unsynced_plc_events(limit=100)
+        if not events:
+            return 0
+
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {table} (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    sqlite_event_id INT NOT NULL,
+                    plc_identifier VARCHAR(64) NOT NULL,
+                    plc_name VARCHAR(128) NOT NULL,
+                    status VARCHAR(32) NOT NULL,
+                    disconnected_time DATETIME NOT NULL,
+                    reconnected_time DATETIME NULL,
+                    disconnection_email_sent TINYINT(1) NOT NULL DEFAULT 0,
+                    reconnection_email_sent TINYINT(1) NOT NULL DEFAULT 0,
+                    updated_at DATETIME NOT NULL,
+                    UNIQUE KEY uniq_sqlite_event_id (sqlite_event_id)
+                )
+                """
+            )
+            upsert_sql = f"""
+                INSERT INTO {table} (
+                    sqlite_event_id, plc_identifier, plc_name, status,
+                    disconnected_time, reconnected_time,
+                    disconnection_email_sent, reconnection_email_sent, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    plc_name = VALUES(plc_name),
+                    status = VALUES(status),
+                    reconnected_time = VALUES(reconnected_time),
+                    disconnection_email_sent = VALUES(disconnection_email_sent),
+                    reconnection_email_sent = VALUES(reconnection_email_sent),
+                    updated_at = VALUES(updated_at)
+            """
+            params = [
+                (
+                    int(ev["id"]),
+                    str(ev["plc_identifier"]),
+                    str(ev["plc_name"]),
+                    str(ev["status"]),
+                    ev["disconnected_time"],
+                    ev.get("reconnected_time"),
+                    int(ev.get("disconnection_email_sent") or 0),
+                    int(ev.get("reconnection_email_sent") or 0),
+                    ev["updated_at"],
+                )
+                for ev in events
+            ]
+            cursor.executemany(upsert_sql, params)
+            conn.commit()
+            synced_ids = [int(ev["id"]) for ev in events]
+            self.sqlite_store.mark_plc_events_mysql_synced(synced_ids)
+            logger.info(
+                "Synced %d PLC connection event(s) to MySQL table %s",
+                len(synced_ids),
+                table,
+                extra={"file_only": True},
+            )
+            return len(synced_ids)
+        finally:
+            cursor.close()
+
+    def sync_plc_events(self) -> int:
+        """Sync unsynced PLC connection events to MySQL without crashing on failure."""
+        if not self.mysql_cfg.get("plc_events_table"):
+            return 0
+        if not self._plc_events_lock.acquire(blocking=False):
+            return 0
+        try:
+            with self._pool.borrow_connection() as conn:
+                return self._sync_plc_events_on_conn(conn)
+        except Exception as exc:
+            logger.warning("Failed to sync PLC connection events to MySQL: %s", exc, extra={"file_only": True})
+            return 0
+        finally:
+            self._plc_events_lock.release()
+
+    def sync_plc_events_async(self) -> None:
+        """Trigger non-blocking background sync of PLC connection events to MySQL."""
+        threading.Thread(
+            target=self.sync_plc_events,
+            name="mysql-plc-events-sync",
+            daemon=True,
+        ).start()
+
     def _run_loop(self) -> None:
         # Startup sync shortly after launch if not stopped
         if not self.stop_event.wait(timeout=self.startup_sync_delay_seconds):
-            if self.sqlite_store.count_pending() > 0:
+            if self.sqlite_store.count_pending() > 0 or self.sqlite_store.get_unsynced_plc_events(limit=1):
                 logger.info("Running startup MySQL sync for pending backlog...", extra={"file_only": True})
                 try:
                     self.sync_once()
@@ -249,6 +343,8 @@ class SyncWorker:
 
         for alert_type, alert_msg in pending_alerts:
             self.record_alert(alert_type, alert_msg)
+
+        self.sync_plc_events()
 
         next_dt = (datetime.now(self.tz) + timedelta(seconds=self.sync_interval_seconds)).strftime(
             "%Y-%m-%d %H:%M:%S"

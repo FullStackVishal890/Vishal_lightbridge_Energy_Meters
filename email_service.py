@@ -184,11 +184,13 @@ class EmailAlertManager:
         sqlite_store: Any,
         stop_event: Optional[threading.Event] = None,
         sender_fn: Any = send_email,
+        on_event_updated: Optional[Any] = None,
     ):
         self.email_cfg = dict(email_cfg or {})
         self.sqlite_store = sqlite_store
         self.stop_event = stop_event or threading.Event()
         self.sender_fn = sender_fn
+        self.on_event_updated = on_event_updated
         self._lock = threading.Lock()
         self._in_flight: set = set()
         self._threads: List[threading.Thread] = []
@@ -253,6 +255,8 @@ class EmailAlertManager:
                                 plc_name,
                                 extra={"file_only": True},
                             )
+                            if self.on_event_updated is not None:
+                                self.on_event_updated()
                         except Exception as exc:
                             logger.error(
                                 "DB update failed marking disconnection_email_sent for event id=%s: %s",
@@ -288,6 +292,8 @@ class EmailAlertManager:
                                 plc_name,
                                 extra={"file_only": True},
                             )
+                            if self.on_event_updated is not None:
+                                self.on_event_updated()
                         except Exception as exc:
                             logger.error(
                                 "DB update failed marking reconnection_email_sent for event id=%s: %s",

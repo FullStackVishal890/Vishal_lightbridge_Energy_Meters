@@ -46,11 +46,13 @@ class PLCConnectionTracker:
         email_manager: EmailAlertManager,
         failure_threshold: int = 3,
         timezone_name: str = "Asia/Kolkata",
+        on_event_updated: Optional[Any] = None,
     ):
         self.sqlite_store = sqlite_store
         self.email_manager = email_manager
         self.failure_threshold = max(1, int(failure_threshold))
         self.tz = ZoneInfo(timezone_name)
+        self.on_event_updated = on_event_updated
         self._states: Dict[str, Dict[str, Any]] = {}
         for ctrl in controllers:
             net_id = ctrl["controller_net_id"]
@@ -133,6 +135,8 @@ class PLCConnectionTracker:
                     plc_name,
                     extra={"file_only": True},
                 )
+                if self.on_event_updated is not None:
+                    self.on_event_updated()
             except Exception as exc:
                 logger.error("DB write failed recording PLC disconnect for %s: %s", plc_name, exc)
 
@@ -171,6 +175,8 @@ class PLCConnectionTracker:
                         plc_name,
                         extra={"file_only": True},
                     )
+                    if self.on_event_updated is not None:
+                        self.on_event_updated()
             except Exception as exc:
                 logger.error("DB write failed recording PLC reconnect for %s: %s", plc_name, exc)
 
@@ -332,6 +338,7 @@ def run() -> int:
             email_cfg=cfg["email"],
             sqlite_store=sqlite_store,
             stop_event=stop_event,
+            on_event_updated=sync_worker.sync_plc_events_async,
         )
         plc_tracker = PLCConnectionTracker(
             controllers=gvl.parameter_list[0]["controllers"],
@@ -339,6 +346,7 @@ def run() -> int:
             email_manager=email_manager,
             failure_threshold=cfg["plc"]["disconnect_failure_threshold"],
             timezone_name=cfg["plc"]["timezone"],
+            on_event_updated=sync_worker.sync_plc_events_async,
         )
 
         # Non-blocking startup checks for PLC and MQTT

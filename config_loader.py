@@ -251,6 +251,9 @@ def load_and_validate_config(
     alerts_table = mysql_cfg.get("alerts_table", "lightbridge_alerts")
     if not isinstance(alerts_table, str) or not _TABLE_NAME_RE.match(alerts_table):
         errors.append("config.json: mysql.alerts_table must be a non-empty alphanumeric/underscore identifier")
+    plc_events_table = mysql_cfg.get("plc_events_table", "lightbridge_plc_connection_events")
+    if not isinstance(plc_events_table, str) or not _TABLE_NAME_RE.match(plc_events_table):
+        errors.append("config.json: mysql.plc_events_table must be a non-empty alphanumeric/underscore identifier")
     connect_timeout = mysql_cfg.get("connect_timeout_seconds", 10)
     if not isinstance(connect_timeout, (int, float)) or connect_timeout <= 0:
         errors.append("config.json: mysql.connect_timeout_seconds must be > 0")
@@ -271,6 +274,7 @@ def load_and_validate_config(
 
     test_table = ""
     test_alerts_table = ""
+    test_plc_events_table = ""
     test_sqlite_path = ""
     if mqtt_mode == "test":
         test_table = mysql_cfg.get("test_table", "")
@@ -284,6 +288,12 @@ def load_and_validate_config(
             errors.append("config.json: mysql.test_alerts_table must be a non-empty alphanumeric/underscore identifier in test mode")
         elif test_alerts_table == alerts_table:
             errors.append("config.json: mysql.test_alerts_table must differ from mysql.alerts_table")
+
+        test_plc_events_table = mysql_cfg.get("test_plc_events_table", f"test_{plc_events_table}")
+        if not isinstance(test_plc_events_table, str) or not _TABLE_NAME_RE.match(test_plc_events_table):
+            errors.append("config.json: mysql.test_plc_events_table must be a non-empty alphanumeric/underscore identifier in test mode")
+        elif test_plc_events_table == plc_events_table:
+            errors.append("config.json: mysql.test_plc_events_table must differ from mysql.plc_events_table")
 
         test_sqlite_path = raw_cfg["sqlite"].get("test_path", "")
         if not isinstance(test_sqlite_path, str) or not test_sqlite_path.strip():
@@ -439,6 +449,7 @@ def load_and_validate_config(
 
     active_table = test_table.strip() if mqtt_mode == "test" else table_name.strip()
     active_alerts_table = test_alerts_table.strip() if mqtt_mode == "test" else alerts_table.strip()
+    active_plc_events_table = test_plc_events_table.strip() if mqtt_mode == "test" else plc_events_table.strip()
     active_sqlite_path = _resolve_path(test_sqlite_path.strip() if mqtt_mode == "test" else sqlite_path.strip())
 
     return {
@@ -451,6 +462,7 @@ def load_and_validate_config(
             "database": str(env_vals["MYSQL_DATABASE"]).strip(),
             "table": active_table,
             "alerts_table": active_alerts_table,
+            "plc_events_table": active_plc_events_table,
             "connect_timeout_seconds": int(connect_timeout),
             "read_timeout_seconds": int(read_timeout),
             "write_timeout_seconds": int(write_timeout),
