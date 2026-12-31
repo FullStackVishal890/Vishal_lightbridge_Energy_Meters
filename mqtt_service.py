@@ -100,6 +100,14 @@ def _extract_rc(reason_code: Any) -> int:
 def on_connect(client, userdata, flags, reason_code, properties=None) -> None:
     global _connected
     rc = _extract_rc(reason_code)
+    cid = getattr(client, "_client_id", b"").decode("utf-8", errors="ignore")
+    logger.info(
+        "MQTT on_connect: client_id=%s rc=%s reason=%s",
+        cid,
+        rc,
+        reason_code,
+        extra={"file_only": True},
+    )
     if rc == 0:
         was_connected = _connected
         _connected = True
@@ -109,6 +117,7 @@ def on_connect(client, userdata, flags, reason_code, properties=None) -> None:
                 "mqtt_connect",
                 f"Connected to MQTT broker {_configured_host}:{_configured_port}",
             )
+            _throttler.clear(logger, "mqtt_disconnect")
         if not was_connected:
             logger.info(
                 "Connected to MQTT broker %s:%s (subscribing to %s)",
@@ -121,7 +130,7 @@ def on_connect(client, userdata, flags, reason_code, properties=None) -> None:
         _flush_queue()
     else:
         _connected = False
-        msg = f"MQTT connection failed to {_configured_host}:{_configured_port} (rc={rc})"
+        msg = f"MQTT connection failed to {_configured_host}:{_configured_port} (rc={rc}, reason={reason_code})"
         if _throttler:
             _throttler.log_error(logger, "mqtt_connect", msg)
         else:
@@ -134,8 +143,16 @@ def on_disconnect(client, userdata, *args) -> None:
     # VERSION2: (flags, reason_code, properties); VERSION1: (rc,)
     reason_code = args[1] if len(args) >= 2 else (args[0] if args else 0)
     rc = _extract_rc(reason_code)
+    cid = getattr(client, "_client_id", b"").decode("utf-8", errors="ignore")
+    logger.warning(
+        "MQTT on_disconnect: client_id=%s rc=%s reason=%s",
+        cid,
+        rc,
+        reason_code,
+        extra={"file_only": True},
+    )
     if rc != 0:
-        msg = f"MQTT disconnected from {_configured_host}:{_configured_port} (rc={rc}); reconnecting in background"
+        msg = f"MQTT disconnected from {_configured_host}:{_configured_port} (rc={rc}, reason={reason_code}); reconnecting in background"
         if _throttler:
             _throttler.log_error(logger, "mqtt_disconnect", msg, level=logging.WARNING)
         else:
