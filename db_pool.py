@@ -1,4 +1,4 @@
-"""Lazy MySQL connection pool factory with liveness checks and read/write timeouts."""
+"""Lazy MySQL connection pool factory with liveness checks and client/session timeouts."""
 
 from contextlib import contextmanager
 import logging
@@ -62,19 +62,26 @@ class MySQLPoolManager:
             self._pool = None
 
     def _apply_session_timeouts(self, conn: Any) -> None:
-        """Apply socket and MySQL session read/write timeouts to a borrowed connection."""
+        """Apply client-side socket and MySQL session read/write timeouts to a borrowed connection."""
         read_timeout = int(self.mysql_cfg.get("read_timeout_seconds", 15))
         write_timeout = int(self.mysql_cfg.get("write_timeout_seconds", 15))
         rw_timeout = max(read_timeout, write_timeout)
 
-        # Apply TCP socket read/write timeout on underlying MySQLSocket if available
+        # Client-side socket timeout on underlying MySQLSocket / Python socket if available
         raw_cnx = getattr(conn, "_cnx", conn)
         sock_obj = getattr(raw_cnx, "_socket", None)
-        if sock_obj is not None and hasattr(sock_obj, "set_connection_timeout"):
-            try:
-                sock_obj.set_connection_timeout(rw_timeout)
-            except Exception:
-                pass
+        if sock_obj is not None:
+            if hasattr(sock_obj, "set_connection_timeout"):
+                try:
+                    sock_obj.set_connection_timeout(rw_timeout)
+                except Exception:
+                    pass
+            py_sock = getattr(sock_obj, "sock", None)
+            if py_sock is not None and hasattr(py_sock, "settimeout"):
+                try:
+                    py_sock.settimeout(float(rw_timeout))
+                except Exception:
+                    pass
 
         cur = conn.cursor()
         try:
@@ -85,6 +92,18 @@ class MySQLPoolManager:
         finally:
             cur.close()
 
+    def _close_quietly(self, conn: Any) -> None:
+        raw_cnx = getattr(conn, "_cnx", None)
+        if raw_cnx is not None:
+            try:
+                raw_cnx.disconnect()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
     def _ensure_alive(self, conn: Any) -> Any:
         """Verify borrowed connection is alive; if stale, reset pool and borrow a fresh one."""
         try:
@@ -93,25 +112,20 @@ class MySQLPoolManager:
             conn.ping(reconnect=False, attempts=1, delay=0)
             return conn
         except mysql.connector.Error:
-            raw_cnx = getattr(conn, "_cnx", None)
-            if raw_cnx is not None:
-                try:
-                    raw_cnx.disconnect()
-                except Exception:
-                    pass
-            try:
-                conn.close()
-            except Exception:
-                pass
+            self._close_quietly(conn)
             self.reset_pool()
             fresh_pool = self._get_or_create_pool()
             fresh_conn = fresh_pool.get_connection()
-            fresh_conn.ping(reconnect=False, attempts=1, delay=0)
-            return fresh_conn
+            try:
+                fresh_conn.ping(reconnect=False, attempts=1, delay=0)
+                return fresh_conn
+            except Exception:
+                self._close_quietly(fresh_conn)
+                raise
 
     @contextmanager
     def borrow_connection(self) -> Iterator[Any]:
-        """Borrow a live, timeout-configured MySQL connection and always return it to the pool."""
+        """Borrow a live, timeout-configured MySQL connection and always return/close it."""
         pool = self._get_or_create_pool()
         conn = pool.get_connection()
         broken = False
@@ -134,17 +148,13 @@ class MySQLPoolManager:
             raise
         finally:
             if broken or not conn.is_connected():
-                raw_cnx = getattr(conn, "_cnx", None)
-                if raw_cnx is not None:
-                    try:
-                        raw_cnx.disconnect()
-                    except Exception:
-                        pass
+                self._close_quietly(conn)
                 self.reset_pool()
-            try:
-                conn.close()
-            except Exception:
-                pass
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 def get_mysql_pool(mysql_cfg: Dict[str, Any]) -> MySQLPoolManager:

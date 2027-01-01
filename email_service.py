@@ -1,10 +1,12 @@
-"""HTTPS email alert sender and background retry manager for PLC connection events."""
+"""HTTPS email alert sender and bounded persistent-outbox worker for PLC connection events."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import html
 import logging
+import queue
 import threading
 from typing import Any, Dict, List, Optional, Tuple, Union
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -43,21 +45,39 @@ def send_email(
     subject: str,
     html_body: str,
     recipients: Union[str, List[str], None] = None,
+    mode: str = "main",
 ) -> bool:
     """Send an HTML email via HTTPS POST using the configured email API contract.
 
-    Never logs passwords. Returns True only on a confirmed successful response.
+    - Never logs passwords.
+    - Blocks sending to production recipients in test mode (2.5f).
+    - Requires explicit 2xx + valid JSON response without error indicators (2.5d).
+    - Note (A11): The Octopus HTTP email API has no idempotency key; a timeout after
+      server acceptance cannot be deduplicated by the API itself.
     """
     if not isinstance(email_cfg, dict):
         logger.warning("Email not sent: email configuration is missing")
         return False
 
+    if str(mode).strip().lower() == "test":
+        test_recipients = normalize_recipients(email_cfg.get("test_recipients"))
+        if recipients is not None:
+            req_recipients = normalize_recipients(recipients)
+            if not test_recipients or req_recipients != test_recipients:
+                logger.info("Blocked email send to non-test recipients in test mode", extra={"file_only": True})
+                return False
+        elif not test_recipients:
+            logger.info("Skipping email send in test mode (no test_recipients configured)", extra={"file_only": True})
+            return False
+        recipients_csv = test_recipients
+    else:
+        recipients_csv = normalize_recipients(
+            recipients if recipients is not None else email_cfg.get("recipients")
+        )
+
     url = str(email_cfg.get("url") or "").strip()
     username = str(email_cfg.get("username") or "").strip()
     password = str(email_cfg.get("password") or "").strip()
-    recipients_csv = normalize_recipients(
-        recipients if recipients is not None else email_cfg.get("recipients")
-    )
 
     if not url or not username or not password or not recipients_csv:
         missing = get_missing_email_keys({**email_cfg, "recipients": recipients_csv})
@@ -87,20 +107,24 @@ def send_email(
     try:
         data = resp.json()
     except ValueError:
-        data = None
+        logger.error("Email API returned non-JSON 2xx response; cannot confirm delivery")
+        return False
 
-    if isinstance(data, dict):
-        if data.get("success") is False:
-            logger.error("Email API returned success=false")
-            return False
-        status_val = str(data.get("status", "")).strip().lower()
-        if status_val in ("error", "fail", "failed"):
-            logger.error("Email API returned status=%s", status_val)
-            return False
-        status_code = data.get("statusCode")
-        if isinstance(status_code, (int, float)) and not isinstance(status_code, bool) and status_code >= 400:
-            logger.error("Email API returned statusCode=%s", status_code)
-            return False
+    if not isinstance(data, dict):
+        logger.error("Email API returned unexpected JSON type %s", type(data).__name__)
+        return False
+
+    if "success" in data and not bool(data.get("success")):
+        logger.error("Email API returned success=%r", data.get("success"))
+        return False
+    status_val = str(data.get("status", "")).strip().lower()
+    if status_val in ("error", "fail", "failed", "rejected"):
+        logger.error("Email API returned status=%s", status_val)
+        return False
+    status_code = data.get("statusCode")
+    if isinstance(status_code, (int, float)) and not isinstance(status_code, bool) and status_code >= 400:
+        logger.error("Email API returned statusCode=%s", status_code)
+        return False
 
     return True
 
@@ -185,7 +209,7 @@ def build_plc_email_content(event: Dict[str, Any], kind: str) -> Tuple[str, str]
 
 
 class EmailAlertManager:
-    """Dispatches PLC disconnection/reconnection emails in background threads with per-event locking."""
+    """Bounded worker + persistent SQLite email_outbox with exponential backoff and dedup (2.5)."""
 
     def __init__(
         self,
@@ -194,174 +218,201 @@ class EmailAlertManager:
         stop_event: Optional[threading.Event] = None,
         sender_fn: Any = send_email,
         on_event_updated: Optional[Any] = None,
+        mode: str = "main",
+        max_queue_size: int = 100,
+        timezone_name: str = "Asia/Kolkata",
     ):
         self.email_cfg = dict(email_cfg or {})
         self.sqlite_store = sqlite_store
         self.stop_event = stop_event or threading.Event()
         self.sender_fn = sender_fn
         self.on_event_updated = on_event_updated
+        self.mode = str(mode or "main").strip().lower()
+        self.tz = ZoneInfo(timezone_name)
+        self._wake_queue: queue.Queue = queue.Queue(maxsize=max(1, int(max_queue_size)))
+        self._worker_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
-        self._in_flight: set = set()
-        self._threads: List[threading.Thread] = []
+        self._in_flight_keys: set = set()
 
-    def _send_with_retries(self, subject: str, html_body: str, plc_name: str, kind: str) -> bool:
-        max_retries = max(1, int(self.email_cfg.get("max_retries", 3)))
-        retry_delay = max(0.0, float(self.email_cfg.get("retry_delay_seconds", 2.0)))
-
-        for attempt in range(1, max_retries + 1):
-            if self.stop_event.is_set():
-                return False
-            ok = self.sender_fn(self.email_cfg, subject, html_body)
-            if ok:
-                logger.info(
-                    "Email sent (%s) for PLC %s on attempt %d/%d",
-                    kind,
-                    plc_name,
-                    attempt,
-                    max_retries,
-                    extra={"terminal": True},
-                )
-                return True
-            logger.warning(
-                "Email attempt %d/%d failed (%s) for PLC %s",
-                attempt,
-                max_retries,
-                kind,
-                plc_name,
-                extra={"file_only": True},
-            )
-            if attempt < max_retries and retry_delay > 0:
-                if self.stop_event.wait(timeout=retry_delay):
-                    return False
-
-        logger.error(
-            "Email failed after %d attempt(s) (%s) for PLC %s; keeping pending for later retry",
-            max_retries,
-            kind,
-            plc_name,
-            extra={"terminal": True},
+    def start(self) -> None:
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            return
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop,
+            name="email-outbox-worker",
+            daemon=True,
         )
-        return False
+        self._worker_thread.start()
 
-    def _process_event(self, event_key: Any, initial_event: Dict[str, Any]) -> None:
-        try:
-            event = dict(initial_event)
-            event_id = event.get("id")
-            plc_name = str(event.get("plc_name") or event.get("plc_identifier") or "Unknown")
+    def is_alive(self) -> bool:
+        return self._worker_thread is not None and self._worker_thread.is_alive()
 
-            # Always send disconnection email before reconnection email
-            if not int(event.get("disconnection_email_sent") or 0):
-                subject, body = build_plc_email_content(event, "disconnection")
-                if self._send_with_retries(subject, body, plc_name, "disconnection"):
-                    event["disconnection_email_sent"] = 1
-                    initial_event["disconnection_email_sent"] = 1
-                    if event_id is not None and self.sqlite_store is not None:
-                        try:
-                            self.sqlite_store.mark_plc_email_sent(event_id, "disconnection")
-                            logger.info(
-                                "DB updated: disconnection_email_sent=1 for event id=%s (%s)",
-                                event_id,
-                                plc_name,
-                                extra={"file_only": True},
-                            )
-                            if self.on_event_updated is not None:
-                                self.on_event_updated()
-                        except Exception as exc:
-                            logger.error(
-                                "DB update failed marking disconnection_email_sent for event id=%s: %s",
-                                event_id,
-                                exc,
-                            )
+    def _effective_recipients(self) -> str:
+        if self.mode == "test":
+            return normalize_recipients(self.email_cfg.get("test_recipients"))
+        return normalize_recipients(self.email_cfg.get("recipients"))
 
-            # Re-check DB in case PLC reconnected while disconnection email was in flight
-            if event_id is not None and self.sqlite_store is not None:
-                try:
-                    pending_rows = self.sqlite_store.get_pending_plc_email_events()
-                    for row in pending_rows:
-                        if row.get("id") == event_id:
-                            event = dict(row)
-                            break
-                except Exception as exc:
-                    logger.error("DB read failed re-checking event id=%s: %s", event_id, exc)
-
-            if (
-                event.get("status") == "connected"
-                and int(event.get("disconnection_email_sent") or 0)
-                and not int(event.get("reconnection_email_sent") or 0)
-            ):
-                subject, body = build_plc_email_content(event, "reconnection")
-                if self._send_with_retries(subject, body, plc_name, "reconnection"):
-                    event["reconnection_email_sent"] = 1
-                    if event_id is not None and self.sqlite_store is not None:
-                        try:
-                            self.sqlite_store.mark_plc_email_sent(event_id, "reconnection")
-                            logger.info(
-                                "DB updated: reconnection_email_sent=1 for event id=%s (%s)",
-                                event_id,
-                                plc_name,
-                                extra={"file_only": True},
-                            )
-                            if self.on_event_updated is not None:
-                                self.on_event_updated()
-                        except Exception as exc:
-                            logger.error(
-                                "DB update failed marking reconnection_email_sent for event id=%s: %s",
-                                event_id,
-                                exc,
-                            )
-        finally:
-            with self._lock:
-                self._in_flight.discard(event_key)
-
-    def dispatch_event(self, event: Dict[str, Any]) -> bool:
-        """Start a background thread for this event unless a send for the same event is already running."""
-        event_id = event.get("id")
-        if event_id is not None:
-            event_key: Any = ("event", int(event_id))
-        else:
-            event_key = (
-                "mem",
-                str(event.get("plc_identifier") or ""),
-                str(event.get("status") or ""),
-                str(event.get("disconnected_time") or ""),
-                str(event.get("reconnected_time") or ""),
-            )
-
-        with self._lock:
-            if event_key in self._in_flight:
-                return False
-            self._in_flight.add(event_key)
-            self._threads = [t for t in self._threads if t.is_alive()]
-            t = threading.Thread(
-                target=self._process_event,
-                args=(event_key, event),
-                name=f"plc-email-{event_id if event_id is not None else 'mem'}",
-                daemon=True,
-            )
-            self._threads.append(t)
-            t.start()
-            return True
-
-    def retry_pending_events(self) -> int:
-        """Dispatch background sends for all pending events in SQLite. Returns count started."""
+    def _enqueue_outbox_for_event(self, event: Dict[str, Any]) -> int:
+        """Persist due email(s) for an event into SQLite email_outbox with deduplication."""
         if self.sqlite_store is None:
             return 0
+        recipients_csv = self._effective_recipients()
+        if not recipients_csv:
+            return 0
+        ev_uuid = str(event.get("event_uuid") or event.get("id") or f"{event.get('plc_identifier')}:{event.get('disconnected_time')}")
+        added = 0
+
+        if not int(event.get("disconnection_email_sent") or 0):
+            subject, body = build_plc_email_content(event, "disconnection")
+            row_id = self.sqlite_store.enqueue_email(
+                dedup_key=f"{ev_uuid}:disconnection",
+                event_uuid=ev_uuid,
+                kind="disconnection",
+                subject=subject,
+                html_body=body,
+                recipients=recipients_csv,
+            )
+            if row_id is not None:
+                added += 1
+
+        if (
+            event.get("status") == "connected"
+            and int(event.get("disconnection_email_sent") or 0)
+            and not int(event.get("reconnection_email_sent") or 0)
+        ):
+            subject, body = build_plc_email_content(event, "reconnection")
+            row_id = self.sqlite_store.enqueue_email(
+                dedup_key=f"{ev_uuid}:reconnection",
+                event_uuid=ev_uuid,
+                kind="reconnection",
+                subject=subject,
+                html_body=body,
+                recipients=recipients_csv,
+            )
+            if row_id is not None:
+                added += 1
+
+        return added
+
+    def _signal_worker(self) -> None:
+        try:
+            self._wake_queue.put_nowait(1)
+        except queue.Full:
+            # 2.5a: Full queue never loses notifications because rows are persisted in SQLite email_outbox
+            pass
+
+    def dispatch_event(self, event: Dict[str, Any]) -> bool:
+        """Persist notification to SQLite email_outbox and wake the bounded worker."""
+        self.start()
+        self._enqueue_outbox_for_event(event)
+        self._signal_worker()
+        return True
+
+    def retry_pending_events(self) -> int:
+        """Seed outbox from any pending plc_connection_events and process due outbox rows."""
+        self.start()
+        count = 0
+        if self.sqlite_store is not None:
+            try:
+                pending_events = self.sqlite_store.get_pending_plc_email_events()
+                for ev in pending_events:
+                    count += self._enqueue_outbox_for_event(ev)
+            except Exception as exc:
+                logger.error("Failed to query pending PLC email events: %s", exc)
+        self._signal_worker()
+        return count
+
+    def _compute_backoff_seconds(self, attempts_done: int) -> float:
+        base_delay = max(1.0, float(self.email_cfg.get("retry_delay_seconds", 2.0)))
+        max_delay = 900.0
+        return min(max_delay, base_delay * (2 ** max(0, attempts_done)))
+
+    def _call_sender(self, subject: str, html_body: str, recipients: str) -> bool:
+        try:
+            return bool(self.sender_fn(self.email_cfg, subject, html_body, recipients=recipients, mode=self.mode))
+        except TypeError:
+            # Support legacy 3-arg test mocks
+            return bool(self.sender_fn(self.email_cfg, subject, html_body))
+
+    def process_due_once(self) -> int:
+        """Process all due emails in email_outbox once. Returns number sent."""
+        if self.sqlite_store is None:
+            return 0
+        sent_count = 0
+        due_rows = self.sqlite_store.get_due_emails(limit=20)
+        max_attempts = max(1, int(self.email_cfg.get("max_retries", 3)))
+
+        for row in due_rows:
+            if self.stop_event.is_set():
+                break
+            dedup_key = row["dedup_key"]
+            with self._lock:
+                if dedup_key in self._in_flight_keys:
+                    continue
+                self._in_flight_keys.add(dedup_key)
+
+            try:
+                ok = self._call_sender(row["subject"], row["html_body"], row["recipients"])
+                if ok:
+                    self.sqlite_store.mark_email_sent(row["id"])
+                    sent_count += 1
+                    logger.info("Email sent (%s) [outbox_id=%s]", row["kind"], row["id"], extra={"terminal": True})
+                    # Also update plc_connection_events if linked
+                    if row.get("event_uuid"):
+                        self._sync_event_email_flag(row["event_uuid"], row["kind"])
+                else:
+                    attempts_next = int(row["attempts"]) + 1
+                    backoff = self._compute_backoff_seconds(int(row["attempts"]))
+                    next_retry = (datetime.now(self.tz) + timedelta(seconds=backoff)).strftime("%Y-%m-%d %H:%M:%S")
+                    dead_letter = attempts_next >= (max_attempts * 5)
+                    self.sqlite_store.mark_email_retry(
+                        row["id"],
+                        next_retry_at=next_retry,
+                        last_error=f"Send failed on attempt {attempts_next}",
+                        dead_letter=dead_letter,
+                    )
+            except Exception as exc:
+                logger.error("Unexpected error processing outbox_id=%s: %s", row["id"], exc)
+            finally:
+                with self._lock:
+                    self._in_flight_keys.discard(dedup_key)
+        return sent_count
+
+    def _sync_event_email_flag(self, event_uuid: str, kind: str) -> None:
+        if kind not in ("disconnection", "reconnection") or self.sqlite_store is None:
+            return
         try:
             pending = self.sqlite_store.get_pending_plc_email_events()
+            for ev in pending:
+                if str(ev.get("event_uuid") or ev.get("id")) == str(event_uuid):
+                    self.sqlite_store.mark_plc_email_sent(ev["id"], kind)
+                    if kind == "disconnection" and ev.get("status") == "connected" and not int(ev.get("reconnection_email_sent") or 0):
+                        # Now enqueue the reconnection email since disconnection is sent
+                        ev_copy = dict(ev)
+                        ev_copy["disconnection_email_sent"] = 1
+                        self._enqueue_outbox_for_event(ev_copy)
+                    if self.on_event_updated is not None:
+                        self.on_event_updated()
+                    break
         except Exception as exc:
-            logger.error("Failed to query pending PLC email events from DB: %s", exc)
-            return 0
+            logger.error("Failed updating plc_connection_events email flag for %s: %s", event_uuid, exc)
 
-        started = 0
-        for event in pending:
-            if self.dispatch_event(event):
-                started += 1
-        return started
+    def _worker_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.process_due_once()
+            except Exception as exc:
+                logger.error("Email outbox worker error: %s", exc)
+            try:
+                self._wake_queue.get(timeout=5.0)
+            except queue.Empty:
+                pass
 
     def wait_all(self, timeout: float = 5.0) -> None:
-        """Wait briefly for active email threads (used in tests and clean shutdown)."""
-        with self._lock:
-            threads = list(self._threads)
-        for t in threads:
-            if t.is_alive():
-                t.join(timeout=timeout)
+        """Process any immediately due emails and wait briefly for the worker thread."""
+        try:
+            self.process_due_once()
+        except Exception:
+            pass
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=timeout)

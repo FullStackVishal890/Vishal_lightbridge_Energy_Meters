@@ -428,6 +428,15 @@ def load_and_validate_config(
     elif raw_recipients is not None:
         errors.append("config.json: email.recipients must be a list or comma-separated string")
 
+    raw_test_recipients = email_cfg.get("test_recipients", [])
+    email_test_recipients: list = []
+    if isinstance(raw_test_recipients, str):
+        email_test_recipients = [r.strip() for r in raw_test_recipients.split(",") if r.strip()]
+    elif isinstance(raw_test_recipients, list):
+        email_test_recipients = [str(r).strip() for r in raw_test_recipients if str(r).strip()]
+    elif raw_test_recipients is not None:
+        errors.append("config.json: email.test_recipients must be a list or comma-separated string")
+
     email_timeout = email_cfg.get("timeout_seconds", 15)
     if not isinstance(email_timeout, (int, float)) or isinstance(email_timeout, bool) or email_timeout <= 0:
         errors.append("config.json: email.timeout_seconds must be > 0")
@@ -516,6 +525,7 @@ def load_and_validate_config(
             "username": email_username,
             "password": email_password,
             "recipients": email_recipients,
+            "test_recipients": email_test_recipients,
             "timeout_seconds": float(email_timeout),
             "max_retries": int(email_max_retries),
             "retry_delay_seconds": float(email_retry_delay),

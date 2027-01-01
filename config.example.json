@@ -61,6 +61,7 @@
     "username": "",
     "password": "",
     "recipients": [],
+    "test_recipients": [],
     "timeout_seconds": 15,
     "max_retries": 3,
     "retry_delay_seconds": 2,

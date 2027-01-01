@@ -1,4 +1,4 @@
-"""Non-blocking MQTT client wrapper with TLS, bounded queue, and rate-limited logging."""
+"""Non-blocking MQTT client wrapper with TLS, bounded queue, freshness check, and health monitoring."""
 
 from collections import deque
 import logging
@@ -20,19 +20,22 @@ logger = logging.getLogger(__name__)
 _DEFAULT_ASK_TOPIC = "lightbridgeElectricMeters-ask"
 _MAX_RETRY_SECONDS = 300
 _MAX_QUEUE_SIZE = 20
+_MAX_SNAPSHOT_AGE_SECONDS = 60.0
 
 _connected = False
 _loop_started = False
 _tls_configured = False
 _mode = "main"
-_allow_control_commands = True
+_allow_read_requests = True
 _configured_host = ""
 _configured_port = 0
 _ask_topic = _DEFAULT_ASK_TOPIC
 _throttler: Optional[ErrorThrottler] = None
 _client_lock = threading.Lock()
-_publish_queue: Deque[Tuple[str, str]] = deque(maxlen=_MAX_QUEUE_SIZE)
+# Queue stores (topic, message, created_monotonic_ts) so stale snapshots are never sent as live (3a)
+_publish_queue: Deque[Tuple[str, str, float]] = deque(maxlen=_MAX_QUEUE_SIZE)
 _queue_lock = threading.Lock()
+_reconnect_timestamps: Deque[float] = deque(maxlen=20)
 
 
 def _normalize_broker_host(server_url: str) -> str:
@@ -59,12 +62,22 @@ def _diagnose_connection_failure(host: str, port: int) -> str:
 
 
 def _flush_queue() -> None:
-    """Publish queued messages when connected without blocking."""
+    """Publish fresh queued messages when connected; drop stale snapshots (3a)."""
+    now = time.monotonic()
     while True:
         with _queue_lock:
             if not _publish_queue or not _connected:
                 return
-            topic, message = _publish_queue.popleft()
+            topic, message, created_ts = _publish_queue.popleft()
+        if (now - created_ts) > _MAX_SNAPSHOT_AGE_SECONDS:
+            logger.warning(
+                "Dropped stale queued MQTT snapshot for %s (age=%.1fs > %.1fs)",
+                topic,
+                now - created_ts,
+                _MAX_SNAPSHOT_AGE_SECONDS,
+                extra={"file_only": True},
+            )
+            continue
         try:
             info = mqttc.publish(topic, message)
             if info.rc != mqtt.MQTT_ERR_SUCCESS:
@@ -74,18 +87,18 @@ def _flush_queue() -> None:
 
 
 def handle_message(topic: str, payload: str) -> None:
+    """Handle incoming MQTT requests. Read-only 'send-data' is allowed in isolated test mode (3b)."""
     if topic == _ask_topic:
-        if not _allow_control_commands:
+        if payload == "send-data" and _allow_read_requests:
+            logger.info("Received MQTT read-only data request on %s (mode=%s)", topic, _mode, extra={"file_only": True})
+            gvl.sendMqttData = True
+        else:
             logger.info(
-                "Ignoring MQTT control command on %s in %s mode",
+                "Ignoring MQTT command on %s in %s mode",
                 topic,
                 _mode,
                 extra={"file_only": True},
             )
-            return
-        logger.info("Received MQTT data request on %s", topic, extra={"file_only": True})
-        if payload == "send-data":
-            gvl.sendMqttData = True
 
 
 def _extract_rc(reason_code: Any) -> int:
@@ -111,6 +124,7 @@ def on_connect(client, userdata, flags, reason_code, properties=None) -> None:
     if rc == 0:
         was_connected = _connected
         _connected = True
+        _reconnect_timestamps.append(time.monotonic())
         if _throttler:
             _throttler.clear(
                 logger,
@@ -140,7 +154,6 @@ def on_connect(client, userdata, flags, reason_code, properties=None) -> None:
 def on_disconnect(client, userdata, *args) -> None:
     global _connected
     _connected = False
-    # VERSION2: (flags, reason_code, properties); VERSION1: (rc,)
     reason_code = args[1] if len(args) >= 2 else (args[0] if args else 0)
     rc = _extract_rc(reason_code)
     cid = getattr(client, "_client_id", b"").decode("utf-8", errors="ignore")
@@ -214,7 +227,7 @@ def connect(
     throttler: Optional[ErrorThrottler] = None,
 ) -> bool:
     """Start non-blocking background MQTT connection (connect_async + loop_start)."""
-    global mqttc, _loop_started, _tls_configured, _mode, _allow_control_commands, _configured_host, _configured_port, _ask_topic, _throttler
+    global mqttc, _loop_started, _tls_configured, _mode, _allow_read_requests, _configured_host, _configured_port, _ask_topic, _throttler
     cfg = mqtt_cfg or gvl.mqtt_broker_details
     if not cfg:
         logger.error("MQTT configuration is not loaded")
@@ -223,7 +236,6 @@ def connect(
     with _client_lock:
         _throttler = throttler
         _mode = str(cfg.get("mode") or "main").strip().lower()
-        _allow_control_commands = _mode != "test"
         broker_host = _normalize_broker_host(cfg.get("host", ""))
         port = int(cfg["port"])
         _configured_host = broker_host
@@ -233,7 +245,11 @@ def connect(
 
         if _mode == "test" and (not _ask_topic.startswith("test/") or (pub_topic and not pub_topic.startswith("test/"))):
             logger.error("Refusing to start MQTT in test mode without 'test/' topic prefix")
+            _allow_read_requests = False
             return False
+
+        # 3b: Allow read-only 'send-data' requests in isolated test mode
+        _allow_read_requests = True
 
         desired_cid = str(cfg.get("client_id") or "").strip()
         if desired_cid and getattr(mqttc, "_client_id", b"").decode("utf-8", errors="ignore") != desired_cid:
@@ -290,6 +306,20 @@ def ensure_connected(
     return _connected
 
 
+def check_health(throttler: Optional[ErrorThrottler] = None) -> bool:
+    """Detect rapid MQTT reconnect loops (A5) and log a throttled warning."""
+    now = time.monotonic()
+    recent = [ts for ts in _reconnect_timestamps if (now - ts) <= 60.0]
+    if len(recent) >= 5:
+        msg = f"MQTT reconnect loop detected ({len(recent)} connects in last 60s; check client_id uniqueness)"
+        if throttler:
+            throttler.log_error(logger, "mqtt_reconnect_loop", msg, level=logging.WARNING)
+        else:
+            logger.warning(msg)
+        return False
+    return _connected
+
+
 def subscribe(topic: str) -> None:
     try:
         mqttc.subscribe(topic, 0)
@@ -297,15 +327,16 @@ def subscribe(topic: str) -> None:
         logger.error("Failed to subscribe to %s: %s", topic, exc)
 
 
-def publish(topic: str, message: str) -> bool:
-    """Queue or publish a message without ever waiting for the broker."""
+def publish(topic: str, message: str, snapshot_ts: Optional[float] = None) -> bool:
+    """Queue or publish a message without blocking; stale snapshots are expired on flush (3a)."""
     if _mode == "test" and not str(topic).startswith("test/"):
         logger.error("Blocked non-test MQTT publish to %s in test mode", topic)
         return False
+    ts = snapshot_ts if snapshot_ts is not None else time.monotonic()
     if not _connected:
         with _queue_lock:
             dropped = len(_publish_queue) == _publish_queue.maxlen
-            _publish_queue.append((topic, message))
+            _publish_queue.append((topic, message, ts))
         msg = f"MQTT broker {_configured_host}:{_configured_port} not connected; queued publish (queue_size={len(_publish_queue)})"
         if dropped:
             msg += " [oldest dropped]"

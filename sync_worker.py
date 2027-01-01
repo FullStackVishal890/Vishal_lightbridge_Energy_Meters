@@ -1,9 +1,10 @@
-"""Background MySQL sync worker: SQLite -> MySQL with batching, confirmation, and conflict handling."""
+"""Background MySQL sync worker: SQLite -> MySQL with full value verification, UUIDs, and progress checks."""
 
 from datetime import datetime, timedelta
 import logging
 import math
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -17,7 +18,11 @@ logger = logging.getLogger(__name__)
 
 
 def validate_record(row: Dict[str, Any]) -> Optional[str]:
-    """Return None if row is valid for MySQL insertion, or a reason string if invalid."""
+    """Return None if row is valid for MySQL insertion, or a reason string if invalid.
+
+    Supports partial meter readings (1.4d): allows None on failed parameters as long as
+    at least one measurement parameter is present and finite.
+    """
     meter_id = row.get("meter_id")
     meter_name = row.get("meter_name")
     dt_val = row.get("dt")
@@ -33,22 +38,33 @@ def validate_record(row: Dict[str, Any]) -> Optional[str]:
     except ValueError:
         return f"Invalid dt format: {dt_val!r}"
 
+    present_count = 0
     for field in FLOAT_FIELDS:
         val = row.get(field)
-        if val is None or isinstance(val, bool):
-            return f"Missing or invalid {field}: {val!r}"
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            return f"Invalid bool for {field}: {val!r}"
         try:
             fval = float(val)
         except (TypeError, ValueError):
             return f"Non-numeric {field}: {val!r}"
         if not math.isfinite(fval):
             return f"Non-finite {field}: {val!r}"
+        present_count += 1
+
+    if present_count == 0:
+        return "All measurement fields are missing/None"
 
     return None
 
 
+def _to_float_or_none(val: Any) -> Optional[float]:
+    return None if val is None else float(val)
+
+
 class SyncWorker:
-    """Runs in a single background thread to sync pending SQLite rows to MySQL."""
+    """Runs in a single background thread to sync pending SQLite rows, events, and alerts to MySQL."""
 
     def __init__(
         self,
@@ -77,8 +93,11 @@ class SyncWorker:
         self._sync_lock = threading.Lock()
         self._plc_events_lock = threading.Lock()
         self._pool = get_mysql_pool(mysql_cfg)
+        self._last_heartbeat_mono = time.monotonic()
+        self._constraints_checked = False
 
     def start(self) -> None:
+        self._last_heartbeat_mono = time.monotonic()
         self._thread = threading.Thread(
             target=self._run_loop,
             name="mysql-sync-worker",
@@ -96,58 +115,123 @@ class SyncWorker:
             next_dt,
             extra={"terminal": True},
         )
-        logger.info(
-            "MySQL sync worker started (interval=%ss, batch_size=%s, table=%s, alerts_table=%s, next_sync=%s)",
-            int(self.sync_interval_seconds),
-            self.batch_size,
-            self.mysql_cfg["table"],
-            self.mysql_cfg.get("alerts_table", "lightbridge_alerts"),
-            next_dt,
-            extra={"file_only": True},
-        )
+
+    def is_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def is_healthy(self) -> bool:
+        if not self.is_alive():
+            return False
+        max_stale = max(300.0, self.sync_interval_seconds * 2.0 + 120.0)
+        return (time.monotonic() - self._last_heartbeat_mono) <= max_stale
 
     def join(self, timeout: float = 10.0) -> None:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
 
-    def _insert_alert_on_conn(
-        self, conn: Any, alert_type: int, message: str, dt_str: Optional[str] = None
-    ) -> None:
+    def record_alert(
+        self, alert_type: int, message: str, source: str = "app", details: Optional[str] = None
+    ) -> bool:
+        """Persist operational alert to SQLite first (3c), then best-effort push to MySQL."""
+        try:
+            self.sqlite_store.record_operational_alert(alert_type, source, message, details=details)
+        except Exception as exc:
+            logger.error("Failed to persist operational alert to SQLite: %s", exc)
+        return self.sync_alerts() > 0
+
+    def sync_alerts(self) -> int:
+        """Sync unsynced local operational_alerts to MySQL alerts_table."""
         alerts_table = self.mysql_cfg.get("alerts_table")
         if not alerts_table:
-            return
+            return 0
+        try:
+            alerts = self.sqlite_store.get_unsynced_alerts(limit=100)
+        except Exception as exc:
+            logger.warning("Failed to read unsynced alerts from SQLite: %s", exc, extra={"file_only": True})
+            return 0
+        if not alerts:
+            return 0
+
+        try:
+            with self._pool.borrow_connection() as conn:
+                cursor = conn.cursor()
+                try:
+                    if alerts_table == self.mysql_cfg["table"]:
+                        sql = (
+                            f"INSERT INTO {alerts_table} "
+                            "(record_type, dt, alert_type, alert_message, alert_ack, updated_at) "
+                            "VALUES (%s, %s, %s, %s, %s, %s)"
+                        )
+                        params = [
+                            ("alert", a["created_at"], int(a["alert_type"]), str(a["message"])[:300], 0, a["created_at"])
+                            for a in alerts
+                        ]
+                    else:
+                        sql = f"INSERT INTO {alerts_table} (dt, type, message, ack) VALUES (%s, %s, %s, %s)"
+                        params = [
+                            (a["created_at"], int(a["alert_type"]), str(a["message"])[:300], 0)
+                            for a in alerts
+                        ]
+                    cursor.executemany(sql, params)
+                    conn.commit()
+                finally:
+                    cursor.close()
+            self.sqlite_store.mark_alerts_mysql_synced([int(a["id"]) for a in alerts])
+            return len(alerts)
+        except Exception as exc:
+            logger.warning("Failed to sync operational alerts to %s: %s", alerts_table, exc, extra={"file_only": True})
+            return 0
+
+    def verify_mysql_constraints(self, conn: Any) -> List[str]:
+        """Verify required MySQL uniqueness constraints exist (1.2d); return list of missing ones."""
+        missing: List[str] = []
+        db_name = self.mysql_cfg["database"]
+        readings_table = self.mysql_cfg["table"]
+        events_table = self.mysql_cfg.get("plc_events_table")
         cursor = conn.cursor()
         try:
-            ts = dt_str or datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
-            if alerts_table == self.mysql_cfg["table"]:
-                sql = (
-                    f"INSERT INTO {alerts_table} "
-                    "(record_type, dt, alert_type, alert_message, alert_ack, updated_at) "
-                    "VALUES (%s, %s, %s, %s, %s, %s)"
+            cursor.execute(
+                """
+                SELECT INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS cols
+                FROM INFORMATION_SCHEMA.STATISTICS
+                WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND NON_UNIQUE = 0
+                GROUP BY INDEX_NAME
+                """,
+                (db_name, readings_table),
+            )
+            unique_cols = {str(r[1]).lower() for r in cursor.fetchall()}
+            if "meter_id,dt" not in unique_cols:
+                missing.append(f"{readings_table}: missing UNIQUE(meter_id, dt)")
+
+            if events_table and events_table != readings_table:
+                cursor.execute(
+                    """
+                    SELECT INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS cols
+                    FROM INFORMATION_SCHEMA.STATISTICS
+                    WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND NON_UNIQUE = 0
+                    GROUP BY INDEX_NAME
+                    """,
+                    (db_name, events_table),
                 )
-                cursor.execute(sql, ("alert", ts, int(alert_type), str(message)[:300], 0, ts))
-            else:
-                sql = f"INSERT INTO {alerts_table} (dt, type, message, ack) VALUES (%s, %s, %s, %s)"
-                cursor.execute(sql, (ts, int(alert_type), str(message)[:300], 0))
-            conn.commit()
+                ev_unique = {str(r[1]).lower() for r in cursor.fetchall()}
+                if "event_uuid" not in ev_unique:
+                    missing.append(f"{events_table}: missing UNIQUE(event_uuid)")
+        except Exception as exc:
+            logger.warning("Could not verify MySQL uniqueness constraints: %s", exc, extra={"file_only": True})
         finally:
             cursor.close()
 
-    def record_alert(self, alert_type: int, message: str, dt_str: Optional[str] = None) -> bool:
-        """Insert an alert row into the configured MySQL alerts table without crashing on failure."""
-        alerts_table = self.mysql_cfg.get("alerts_table")
-        if not alerts_table:
-            return False
-        try:
-            with self._pool.borrow_connection() as conn:
-                self._insert_alert_on_conn(conn, alert_type, message, dt_str=dt_str)
-                return True
-        except Exception as exc:
-            logger.warning("Failed to record alert to %s: %s", alerts_table, exc, extra={"file_only": True})
-            return False
+        if missing:
+            msg = "Missing MySQL uniqueness constraints: " + "; ".join(missing)
+            logger.error(msg)
+            try:
+                self.sqlite_store.record_operational_alert(1, "mysql_schema", msg)
+            except Exception:
+                pass
+        return missing
 
     def _sync_plc_events_on_conn(self, conn: Any) -> int:
-        """Create plc_events_table if needed and upsert unsynced SQLite PLC events to MySQL."""
+        """Upsert unsynced SQLite PLC events to MySQL by event_uuid with revision-safe marking (2.1, 2.2, 3f)."""
         table = self.mysql_cfg.get("plc_events_table")
         if not table:
             return 0
@@ -155,10 +239,15 @@ class SyncWorker:
         if not events:
             return 0
 
+        uploaded_revs: List[Tuple[int, int]] = [
+            (int(ev["id"]), int(ev.get("revision") or 1)) for ev in events
+        ]
+
         cursor = conn.cursor()
         try:
             if table == self.mysql_cfg["table"]:
                 for ev in events:
+                    ev_uuid = str(ev["event_uuid"])
                     plc_id = str(ev["plc_identifier"])
                     plc_name = str(ev["plc_name"])
                     status = str(ev["status"])
@@ -204,29 +293,13 @@ class SyncWorker:
                         )
                 conn.commit()
             else:
-                cursor.execute(
-                    f"""
-                    CREATE TABLE IF NOT EXISTS {table} (
-                        id INT AUTO_INCREMENT PRIMARY KEY,
-                        sqlite_event_id INT NOT NULL,
-                        plc_identifier VARCHAR(64) NOT NULL,
-                        plc_name VARCHAR(128) NOT NULL,
-                        status VARCHAR(32) NOT NULL,
-                        disconnected_time DATETIME NOT NULL,
-                        reconnected_time DATETIME NULL,
-                        disconnection_email_sent TINYINT(1) NOT NULL DEFAULT 0,
-                        reconnection_email_sent TINYINT(1) NOT NULL DEFAULT 0,
-                        updated_at DATETIME NOT NULL,
-                        UNIQUE KEY uniq_sqlite_event_id (sqlite_event_id)
-                    )
-                    """
-                )
+                # 3f: No CREATE TABLE IF NOT EXISTS at runtime; tables are provisioned via setup_mysql.sql
                 upsert_sql = f"""
                     INSERT INTO {table} (
-                        sqlite_event_id, plc_identifier, plc_name, status,
+                        event_uuid, sqlite_event_id, plc_identifier, plc_name, status,
                         disconnected_time, reconnected_time,
-                        disconnection_email_sent, reconnection_email_sent, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        disconnection_email_sent, reconnection_email_sent, revision, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON DUPLICATE KEY UPDATE
                         plc_identifier = VALUES(plc_identifier),
                         plc_name = VALUES(plc_name),
@@ -234,10 +307,12 @@ class SyncWorker:
                         reconnected_time = VALUES(reconnected_time),
                         disconnection_email_sent = VALUES(disconnection_email_sent),
                         reconnection_email_sent = VALUES(reconnection_email_sent),
+                        revision = GREATEST(revision, VALUES(revision)),
                         updated_at = VALUES(updated_at)
                 """
                 params = [
                     (
+                        str(ev["event_uuid"]),
                         int(ev["id"]),
                         str(ev["plc_identifier"]),
                         str(ev["plc_name"]),
@@ -246,21 +321,23 @@ class SyncWorker:
                         ev.get("reconnected_time"),
                         int(ev.get("disconnection_email_sent") or 0),
                         int(ev.get("reconnection_email_sent") or 0),
+                        int(ev.get("revision") or 1),
                         ev["updated_at"],
                     )
                     for ev in events
                 ]
                 cursor.executemany(upsert_sql, params)
                 conn.commit()
-            synced_ids = [int(ev["id"]) for ev in events]
-            self.sqlite_store.mark_plc_events_mysql_synced(synced_ids)
+
+            marked = self.sqlite_store.mark_plc_events_mysql_synced(uploaded_revs)
             logger.info(
-                "Synced %d PLC connection event(s) to MySQL table %s",
-                len(synced_ids),
+                "Synced %d PLC connection event(s) to MySQL table %s (marked=%d)",
+                len(uploaded_revs),
                 table,
+                marked,
                 extra={"file_only": True},
             )
-            return len(synced_ids)
+            return len(uploaded_revs)
         finally:
             cursor.close()
 
@@ -288,9 +365,13 @@ class SyncWorker:
         ).start()
 
     def _run_loop(self) -> None:
-        # Startup sync shortly after launch if not stopped
         if not self.stop_event.wait(timeout=self.startup_sync_delay_seconds):
-            if self.sqlite_store.count_pending() > 0 or self.sqlite_store.get_unsynced_plc_events(limit=1):
+            self._last_heartbeat_mono = time.monotonic()
+            if (
+                self.sqlite_store.count_pending() > 0
+                or self.sqlite_store.get_unsynced_plc_events(limit=1)
+                or self.sqlite_store.get_unsynced_alerts(limit=1)
+            ):
                 logger.info("Running startup MySQL sync for pending backlog...", extra={"file_only": True})
                 try:
                     self.sync_once()
@@ -298,20 +379,18 @@ class SyncWorker:
                     self.throttler.log_error(logger, "sync_unexpected", f"Unexpected startup sync error: {exc}")
 
         while not self.stop_event.is_set():
-            # Wait for sync interval or stop signal
+            self._last_heartbeat_mono = time.monotonic()
             if self.stop_event.wait(timeout=self.sync_interval_seconds):
                 break
+            self._last_heartbeat_mono = time.monotonic()
             try:
                 self.sync_once()
             except Exception as exc:
                 self.throttler.log_error(logger, "sync_unexpected", f"Unexpected sync worker error: {exc}")
-            next_dt = (datetime.now(self.tz) + timedelta(seconds=self.sync_interval_seconds)).strftime(
-                "%Y-%m-%d %H:%M:%S"
-            )
-            logger.info("Next MySQL sync scheduled at %s", next_dt, extra={"file_only": True})
+            self._last_heartbeat_mono = time.monotonic()
 
     def sync_once(self) -> Dict[str, int]:
-        """Sync pending batches from SQLite to MySQL using one reused connection. Returns summary counts."""
+        """Sync pending batches from SQLite to MySQL with full post-commit verification and progress detection."""
         stats = {
             "inserted": 0,
             "already_synced": 0,
@@ -320,6 +399,7 @@ class SyncWorker:
             "cleared": 0,
             "connection_errors": 0,
             "batches": 0,
+            "no_progress_aborts": 0,
         }
         if not self._sync_lock.acquire(blocking=False):
             logger.warning("Sync already in progress; skipping overlapping sync trigger", extra={"file_only": True})
@@ -328,7 +408,6 @@ class SyncWorker:
         try:
             batches_processed = 0
             reconnected_once = False
-            pending_alerts: List[Tuple[int, str]] = []
 
             def _next_valid_batch() -> Optional[List[Dict[str, Any]]]:
                 while not self.stop_event.is_set() and batches_processed < self.max_batches_per_cycle:
@@ -348,7 +427,12 @@ class SyncWorker:
                             )
                             self.sqlite_store.move_to_failed(row, reason)
                             stats["invalid"] += 1
-                            pending_alerts.append((2, f"Invalid meter reading skipped ({row.get('meter_id')}): {reason}"))
+                            try:
+                                self.sqlite_store.record_operational_alert(
+                                    2, "sync_validation", f"Invalid reading ({row.get('meter_id')}): {reason}"
+                                )
+                            except Exception:
+                                pass
                         else:
                             valid_rows.append(row)
                     if valid_rows:
@@ -359,6 +443,9 @@ class SyncWorker:
             while pending_valid is not None and not self.stop_event.is_set():
                 try:
                     with self._pool.borrow_connection() as conn:
+                        if not self._constraints_checked:
+                            self.verify_mysql_constraints(conn)
+                            self._constraints_checked = True
                         self.throttler.clear(logger, "mysql_connect", "MySQL connection restored")
                         while pending_valid is not None and not self.stop_event.is_set():
                             if batches_processed > 0 and self.batch_pause_seconds > 0:
@@ -369,6 +456,19 @@ class SyncWorker:
                                 stats[k] += v
                             batches_processed += 1
                             stats["batches"] += 1
+
+                            # 1.5b: Detect zero-progress batch to prevent infinite spin
+                            if batch_stats["cleared"] == 0 and batch_stats["conflicts"] == 0:
+                                stats["no_progress_aborts"] += 1
+                                msg = "MySQL sync batch made zero progress; aborting cycle"
+                                logger.error(msg)
+                                try:
+                                    self.sqlite_store.record_operational_alert(1, "sync_no_progress", msg)
+                                except Exception:
+                                    pass
+                                pending_valid = None
+                                break
+
                             pending_valid = _next_valid_batch()
                 except mysql.connector.Error as exc:
                     if batches_processed > 0 and not reconnected_once:
@@ -397,10 +497,8 @@ class SyncWorker:
         finally:
             self._sync_lock.release()
 
-        for alert_type, alert_msg in pending_alerts:
-            self.record_alert(alert_type, alert_msg)
-
         self.sync_plc_events()
+        self.sync_alerts()
 
         next_dt = (datetime.now(self.tz) + timedelta(seconds=self.sync_interval_seconds)).strftime(
             "%Y-%m-%d %H:%M:%S"
@@ -416,26 +514,6 @@ class SyncWorker:
                 next_dt,
                 extra={"terminal": True},
             )
-        if stats["connection_errors"] > 0:
-            logger.info(
-                "Sync cycle incomplete due to MySQL connection error (pending_remaining=%d)",
-                self.sqlite_store.count_pending(),
-                extra={"file_only": True},
-            )
-        elif any(stats[k] > 0 for k in ("inserted", "already_synced", "conflicts", "invalid", "cleared")):
-            logger.info(
-                "Sync cycle complete: batches=%d, inserted=%d, already_synced=%d, cleared_from_sqlite=%d, conflicts=%d, invalid=%d, pending_remaining=%d",
-                stats["batches"],
-                stats["inserted"],
-                stats["already_synced"],
-                stats["cleared"],
-                stats["conflicts"],
-                stats["invalid"],
-                self.sqlite_store.count_pending(),
-                extra={"file_only": True},
-            )
-        else:
-            logger.info("Sync cycle complete: no pending records to sync", extra={"file_only": True})
         return stats
 
     def _fetch_existing_map(
@@ -456,7 +534,10 @@ class SyncWorker:
         existing: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for rec in cursor.fetchall():
             dt_str = rec[1].strftime("%Y-%m-%d %H:%M:%S") if hasattr(rec[1], "strftime") else str(rec[1])
-            existing[(rec[0], dt_str)] = {
+            key = (rec[0], dt_str)
+            if key in existing:
+                logger.error("Duplicate (meter_id=%s, dt=%s) rows found in MySQL table %s", rec[0], dt_str, table)
+            existing[key] = {
                 "meter_id": rec[0],
                 "dt": dt_str,
                 "meter_name": rec[2],
@@ -468,6 +549,46 @@ class SyncWorker:
                 "kwh": rec[8],
             }
         return existing
+
+    def _verify_post_commit(
+        self,
+        cursor: Any,
+        table: str,
+        rows: List[Dict[str, Any]],
+        confirmed_ids: List[int],
+        batch_stats: Dict[str, int],
+    ) -> None:
+        """1.2a / 1.2b: Verify BOTH identity and ALL measurement values after commit before deleting local rows."""
+        confirmed_map = self._fetch_existing_map(cursor, table, rows)
+        for r in rows:
+            key = (r["meter_id"], r["dt"])
+            remote = confirmed_map.get(key)
+            if remote is None:
+                continue
+            if values_match(r, remote):
+                confirmed_ids.append(r["id"])
+                batch_stats["inserted"] += 1
+            else:
+                logger.error(
+                    "Post-commit verification mismatch for meter_id=%s dt=%s; quarantining local row id=%s",
+                    r["meter_id"],
+                    r["dt"],
+                    r["id"],
+                )
+                self.sqlite_store.move_to_failed(
+                    r,
+                    "Post-commit verification mismatch with MySQL values",
+                    existing_mysql_values=remote,
+                )
+                batch_stats["conflicts"] += 1
+                try:
+                    self.sqlite_store.record_operational_alert(
+                        2,
+                        "sync_verify",
+                        f"Post-commit mismatch on {r['meter_id']} at {r['dt']}",
+                    )
+                except Exception:
+                    pass
 
     def _sync_batch(self, conn: mysql.connector.MySQLConnection, rows: List[Dict[str, Any]]) -> Dict[str, int]:
         table = self.mysql_cfg["table"]
@@ -500,13 +621,13 @@ class SyncWorker:
                         )
                         batch_stats["conflicts"] += 1
                         try:
-                            self._insert_alert_on_conn(
-                                conn,
+                            self.sqlite_store.record_operational_alert(
                                 2,
+                                "sync_conflict",
                                 f"Conflict on meter {row['meter_id']} at {row['dt']}: MySQL values differ from SQLite",
                             )
-                        except Exception as alert_exc:
-                            logger.warning("Failed to record conflict alert: %s", alert_exc, extra={"file_only": True})
+                        except Exception:
+                            pass
                 else:
                     to_insert.append(row)
 
@@ -520,12 +641,12 @@ class SyncWorker:
                     (
                         r["meter_id"],
                         r["meter_name"],
-                        float(r["total_watts"]),
-                        float(r["power_factor"]),
-                        float(r["VLL_average"]),
-                        float(r["VLN_average"]),
-                        float(r["avg_ampere"]),
-                        float(r["kwh"]),
+                        _to_float_or_none(r.get("total_watts")),
+                        _to_float_or_none(r.get("power_factor")),
+                        _to_float_or_none(r.get("VLL_average")),
+                        _to_float_or_none(r.get("VLN_average")),
+                        _to_float_or_none(r.get("avg_ampere")),
+                        _to_float_or_none(r.get("kwh")),
                         r["dt"],
                     )
                     for r in to_insert
@@ -533,15 +654,9 @@ class SyncWorker:
                 try:
                     cursor.executemany(insert_sql, values_list)
                     conn.commit()
-                    # Confirm inserted rows are actually present in MySQL before deleting from SQLite
-                    confirmed_map = self._fetch_existing_map(cursor, table, to_insert)
-                    for r in to_insert:
-                        if (r["meter_id"], r["dt"]) in confirmed_map:
-                            confirmed_ids.append(r["id"])
-                            batch_stats["inserted"] += 1
+                    self._verify_post_commit(cursor, table, to_insert, confirmed_ids, batch_stats)
                 except mysql.connector.IntegrityError:
                     conn.rollback()
-                    # Fall back to row-by-row so one bad/conflicting row never blocks the rest
                     for r in to_insert:
                         try:
                             cursor.execute(
@@ -549,20 +664,17 @@ class SyncWorker:
                                 (
                                     r["meter_id"],
                                     r["meter_name"],
-                                    float(r["total_watts"]),
-                                    float(r["power_factor"]),
-                                    float(r["VLL_average"]),
-                                    float(r["VLN_average"]),
-                                    float(r["avg_ampere"]),
-                                    float(r["kwh"]),
+                                    _to_float_or_none(r.get("total_watts")),
+                                    _to_float_or_none(r.get("power_factor")),
+                                    _to_float_or_none(r.get("VLL_average")),
+                                    _to_float_or_none(r.get("VLN_average")),
+                                    _to_float_or_none(r.get("avg_ampere")),
+                                    _to_float_or_none(r.get("kwh")),
                                     r["dt"],
                                 ),
                             )
                             conn.commit()
-                            confirmed_map = self._fetch_existing_map(cursor, table, [r])
-                            if (r["meter_id"], r["dt"]) in confirmed_map:
-                                confirmed_ids.append(r["id"])
-                                batch_stats["inserted"] += 1
+                            self._verify_post_commit(cursor, table, [r], confirmed_ids, batch_stats)
                         except mysql.connector.IntegrityError as row_exc:
                             conn.rollback()
                             existing = self._fetch_existing_map(cursor, table, [r]).get((r["meter_id"], r["dt"]))
@@ -578,12 +690,13 @@ class SyncWorker:
                                 batch_stats["conflicts"] += 1
                             else:
                                 self.sqlite_store.move_to_failed(r, f"MySQL IntegrityError: {row_exc}")
+                                batch_stats["conflicts"] += 1
                         except mysql.connector.DataError as row_exc:
                             conn.rollback()
                             self.sqlite_store.move_to_failed(r, f"MySQL DataError: {row_exc}")
+                            batch_stats["conflicts"] += 1
                 except mysql.connector.DataError:
                     conn.rollback()
-                    # Row-by-row isolation for data errors (e.g., out-of-range/bad column value)
                     for r in to_insert:
                         try:
                             cursor.execute(
@@ -591,23 +704,21 @@ class SyncWorker:
                                 (
                                     r["meter_id"],
                                     r["meter_name"],
-                                    float(r["total_watts"]),
-                                    float(r["power_factor"]),
-                                    float(r["VLL_average"]),
-                                    float(r["VLN_average"]),
-                                    float(r["avg_ampere"]),
-                                    float(r["kwh"]),
+                                    _to_float_or_none(r.get("total_watts")),
+                                    _to_float_or_none(r.get("power_factor")),
+                                    _to_float_or_none(r.get("VLL_average")),
+                                    _to_float_or_none(r.get("VLN_average")),
+                                    _to_float_or_none(r.get("avg_ampere")),
+                                    _to_float_or_none(r.get("kwh")),
                                     r["dt"],
                                 ),
                             )
                             conn.commit()
-                            confirmed_map = self._fetch_existing_map(cursor, table, [r])
-                            if (r["meter_id"], r["dt"]) in confirmed_map:
-                                confirmed_ids.append(r["id"])
-                                batch_stats["inserted"] += 1
+                            self._verify_post_commit(cursor, table, [r], confirmed_ids, batch_stats)
                         except (mysql.connector.DataError, mysql.connector.IntegrityError) as row_exc:
                             conn.rollback()
                             self.sqlite_store.move_to_failed(r, f"MySQL row error: {row_exc}")
+                            batch_stats["conflicts"] += 1
 
             if confirmed_ids:
                 deleted = self.sqlite_store.delete_synced_ids(confirmed_ids)
