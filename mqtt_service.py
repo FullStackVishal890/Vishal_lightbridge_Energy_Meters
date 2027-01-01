@@ -320,13 +320,6 @@ def check_health(throttler: Optional[ErrorThrottler] = None) -> bool:
     return _connected
 
 
-def subscribe(topic: str) -> None:
-    try:
-        mqttc.subscribe(topic, 0)
-    except Exception as exc:
-        logger.error("Failed to subscribe to %s: %s", topic, exc)
-
-
 def publish(topic: str, message: str, snapshot_ts: Optional[float] = None) -> bool:
     """Queue or publish a message without blocking; stale snapshots are expired on flush (3a)."""
     if _mode == "test" and not str(topic).startswith("test/"):

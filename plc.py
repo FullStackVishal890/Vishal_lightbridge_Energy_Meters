@@ -102,12 +102,6 @@ def check_controllers_status(timeout_seconds: float = 2.0) -> Dict[str, bool]:
     return statuses
 
 
-def check_controller_availability(timeout_seconds: float = 2.0) -> bool:
-    """Probe controllers once with a bounded timeout (non-blocking startup check)."""
-    statuses = check_controllers_status(timeout_seconds=timeout_seconds)
-    return all(statuses.values())
-
-
 def _read_controller_batch(
     plc_obj: Any,
     items: List[Dict[str, Any]],

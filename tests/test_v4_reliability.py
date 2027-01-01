@@ -1,7 +1,5 @@
 """Comprehensive Version 4 regression and failure-simulation tests (mocks & temp DBs only)."""
 
-from datetime import datetime, timedelta
-import json
 import os
 import sqlite3
 import sys
@@ -556,3 +554,185 @@ def test_sqlite_durability_backup_metrics_and_single_instance(tmp_path):
             lock2.acquire()
     finally:
         lock1.release()
+
+
+# ---- Part A: PLC Email Alert Rules Tests ----
+
+def _email_cfg():
+    return {
+        "url": "https://example.invalid/send",
+        "username": "u",
+        "password": "p",
+        "recipients": ["ops@example.com"],
+        "test_recipients": [],
+        "timeout_seconds": 5,
+        "max_retries": 3,
+        "retry_delay_seconds": 1,
+    }
+
+
+def test_one_disconnect_one_reconnect_and_no_repeats(tmp_path):
+    store = SQLiteStore(str(tmp_path / "alerts1.db"))
+    sent = []
+
+    def fake_sender(cfg, subj, body, recipients=None, mode="main"):
+        sent.append(subj)
+        return True
+
+    mgr = EmailAlertManager(_email_cfg(), store, sender_fn=fake_sender, mode="main")
+    tracker = main.PLCConnectionTracker(
+        controllers=[{"controller_name": "PLC-1", "controller_net_id": "5.1.1.1.1.1"}],
+        sqlite_store=store,
+        email_manager=mgr,
+        failure_threshold=2,
+        disconnect_confirm_seconds=0.0,
+    )
+
+    # Normal startup when connected and no open outage -> 0 emails
+    tracker.reconcile_startup({"5.1.1.1.1.1": True})
+    mgr.process_due_once()
+    assert len(sent) == 0
+
+    # Connected -> Disconnected (threshold=2) -> exactly 1 disconnect email
+    tracker.process_poll_results({"5.1.1.1.1.1": plc.STATUS_DISCONNECTED}, is_scheduled_cycle=True)
+    tracker.process_poll_results({"5.1.1.1.1.1": plc.STATUS_DISCONNECTED}, is_scheduled_cycle=True)
+    mgr.process_due_once()
+    assert len(sent) == 1
+    assert "Disconnected" in sent[0]
+
+    # Staying disconnected for 5 more cycles -> 0 repeat emails
+    for _ in range(5):
+        tracker.process_poll_results({"5.1.1.1.1.1": plc.STATUS_DISCONNECTED}, is_scheduled_cycle=True)
+        mgr.process_due_once()
+    assert len(sent) == 1
+
+    # Disconnected -> Connected -> exactly 1 reconnect email
+    tracker.process_poll_results({"5.1.1.1.1.1": plc.STATUS_CONNECTED}, is_scheduled_cycle=True)
+    mgr.process_due_once()
+    assert len(sent) == 2
+    assert "Reconnected" in sent[1]
+
+
+def test_restart_during_outage_does_not_resend_disconnect_email(tmp_path):
+    db_path = str(tmp_path / "alerts_restart.db")
+    store1 = SQLiteStore(db_path)
+    sent = []
+
+    def fake_sender(cfg, subj, body, recipients=None, mode="main"):
+        sent.append(subj)
+        return True
+
+    mgr1 = EmailAlertManager(_email_cfg(), store1, sender_fn=fake_sender, mode="main")
+    tracker1 = main.PLCConnectionTracker(
+        controllers=[{"controller_name": "PLC-1", "controller_net_id": "5.1.1.1.1.1"}],
+        sqlite_store=store1,
+        email_manager=mgr1,
+        failure_threshold=1,
+        disconnect_confirm_seconds=0.0,
+    )
+    tracker1.process_poll_results({"5.1.1.1.1.1": plc.STATUS_DISCONNECTED}, is_scheduled_cycle=True)
+    mgr1.process_due_once()
+    assert len(sent) == 1
+
+    # Simulate app restart while PLC is still disconnected
+    store2 = SQLiteStore(db_path)
+    mgr2 = EmailAlertManager(_email_cfg(), store2, sender_fn=fake_sender, mode="main")
+    tracker2 = main.PLCConnectionTracker(
+        controllers=[{"controller_name": "PLC-1", "controller_net_id": "5.1.1.1.1.1"}],
+        sqlite_store=store2,
+        email_manager=mgr2,
+        failure_threshold=1,
+        disconnect_confirm_seconds=0.0,
+    )
+    tracker2.reconcile_startup({"5.1.1.1.1.1": False})
+    mgr2.process_due_once()
+    assert len(sent) == 1
+
+
+def test_short_network_flicker_sends_no_email(tmp_path):
+    store = SQLiteStore(str(tmp_path / "flicker.db"))
+    sent = []
+
+    def fake_sender(cfg, subj, body, recipients=None, mode="main"):
+        sent.append(subj)
+        return True
+
+    mgr = EmailAlertManager(_email_cfg(), store, sender_fn=fake_sender, mode="main")
+    tracker = main.PLCConnectionTracker(
+        controllers=[{"controller_name": "PLC-1", "controller_net_id": "5.1.1.1.1.1"}],
+        sqlite_store=store,
+        email_manager=mgr,
+        failure_threshold=3,
+        disconnect_confirm_seconds=300.0,
+    )
+
+    # 2 failures (below threshold & confirm time), then recovers
+    tracker.process_poll_results({"5.1.1.1.1.1": plc.STATUS_DISCONNECTED}, is_scheduled_cycle=True)
+    tracker.process_poll_results({"5.1.1.1.1.1": plc.STATUS_DISCONNECTED}, is_scheduled_cycle=True)
+    tracker.process_poll_results({"5.1.1.1.1.1": plc.STATUS_CONNECTED}, is_scheduled_cycle=True)
+    mgr.process_due_once()
+    assert len(sent) == 0
+
+
+def test_email_api_failure_marks_sent_only_on_success(tmp_path):
+    store = SQLiteStore(str(tmp_path / "api_fail.db"))
+    ev = store.record_plc_disconnect("5.1.1.1.1.1", "PLC-1", disconnected_time="2027-01-01 10:00:00")
+
+    bad_resp = mock.MagicMock(status_code=500)
+    ok_resp = mock.MagicMock(status_code=200)
+    ok_resp.json.return_value = {"success": True}
+
+    mgr = EmailAlertManager(_email_cfg(), store, mode="main")
+    mgr.dispatch_event(ev)
+
+    with mock.patch("email_service.requests.post", return_value=bad_resp):
+        assert mgr.process_due_once() == 0
+    assert store.get_pending_plc_email_events()[0]["disconnection_email_sent"] == 0
+
+    with store._connect() as conn:
+        conn.execute("UPDATE email_outbox SET next_retry_at = '2020-01-01 00:00:00'")
+
+    with mock.patch("email_service.requests.post", return_value=ok_resp):
+        assert mgr.process_due_once() == 1
+    assert store.get_pending_plc_email_events() == []
+
+
+def test_two_plcs_at_once_independent_alerts(tmp_path):
+    store = SQLiteStore(str(tmp_path / "two_plcs.db"))
+    sent = []
+
+    def fake_sender(cfg, subj, body, recipients=None, mode="main"):
+        sent.append(subj)
+        return True
+
+    mgr = EmailAlertManager(_email_cfg(), store, sender_fn=fake_sender, mode="main")
+    tracker = main.PLCConnectionTracker(
+        controllers=[
+            {"controller_name": "PLC-A", "controller_net_id": "5.1.1.1.1.1"},
+            {"controller_name": "PLC-B", "controller_net_id": "5.1.1.1.1.2"},
+        ],
+        sqlite_store=store,
+        email_manager=mgr,
+        failure_threshold=1,
+        disconnect_confirm_seconds=0.0,
+    )
+
+    # Only PLC-A disconnects; PLC-B stays connected
+    tracker.process_poll_results(
+        {"5.1.1.1.1.1": plc.STATUS_DISCONNECTED, "5.1.1.1.1.2": plc.STATUS_CONNECTED},
+        is_scheduled_cycle=True,
+    )
+    mgr.process_due_once()
+    assert len(sent) == 1
+    assert "PLC-A" in sent[0]
+
+    # Now PLC-B disconnects while PLC-A reconnects
+    tracker.process_poll_results(
+        {"5.1.1.1.1.1": plc.STATUS_CONNECTED, "5.1.1.1.1.2": plc.STATUS_DISCONNECTED},
+        is_scheduled_cycle=True,
+    )
+    mgr.process_due_once()
+    assert len(sent) == 3
+    assert any("PLC-A" in s and "Reconnected" in s for s in sent)
+    assert any("PLC-B" in s and "Disconnected" in s for s in sent)
+

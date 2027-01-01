@@ -348,6 +348,9 @@ def load_and_validate_config(
     disconnect_failure_threshold = plc_cfg.get("disconnect_failure_threshold", 3)
     if not isinstance(disconnect_failure_threshold, int) or isinstance(disconnect_failure_threshold, bool) or disconnect_failure_threshold < 1:
         errors.append("config.json: plc.disconnect_failure_threshold must be a positive integer")
+    disconnect_confirm_seconds = plc_cfg.get("disconnect_confirm_seconds", 1200)
+    if not isinstance(disconnect_confirm_seconds, (int, float)) or isinstance(disconnect_confirm_seconds, bool) or disconnect_confirm_seconds < 0:
+        errors.append("config.json: plc.disconnect_confirm_seconds must be >= 0")
     tz_name = plc_cfg.get("timezone", "Asia/Kolkata")
     if not isinstance(tz_name, str) or not tz_name.strip():
         errors.append(f"config.json: plc.timezone {tz_name!r} is not a valid IANA timezone")
@@ -511,6 +514,7 @@ def load_and_validate_config(
             "enable_reset_meter_values": bool(plc_cfg["enable_reset_meter_values"]),
             "timezone": tz_name,
             "disconnect_failure_threshold": int(disconnect_failure_threshold),
+            "disconnect_confirm_seconds": float(disconnect_confirm_seconds),
             "controllers": controllers_net_ids,
         },
         "logging": {

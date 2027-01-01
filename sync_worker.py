@@ -247,7 +247,6 @@ class SyncWorker:
         try:
             if table == self.mysql_cfg["table"]:
                 for ev in events:
-                    ev_uuid = str(ev["event_uuid"])
                     plc_id = str(ev["plc_identifier"])
                     plc_name = str(ev["plc_name"])
                     status = str(ev["status"])

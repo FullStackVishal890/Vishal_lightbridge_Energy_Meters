@@ -222,6 +222,7 @@ class PLCConnectionTracker:
         email_manager: EmailAlertManager,
         failure_threshold: int = 3,
         collection_interval_seconds: float = 600.0,
+        disconnect_confirm_seconds: Optional[float] = None,
         timezone_name: str = "Asia/Kolkata",
         on_event_updated: Optional[Any] = None,
         event_retry_buffer: Optional[PLCEventRetryBuffer] = None,
@@ -230,6 +231,12 @@ class PLCConnectionTracker:
         self.email_manager = email_manager
         self.failure_threshold = max(1, int(failure_threshold))
         self.collection_interval_seconds = float(collection_interval_seconds)
+        if disconnect_confirm_seconds is not None:
+            self.disconnect_confirm_seconds = max(0.0, float(disconnect_confirm_seconds))
+        else:
+            self.disconnect_confirm_seconds = max(
+                0.0, (self.failure_threshold - 1) * self.collection_interval_seconds * 0.8
+            )
         self.tz = ZoneInfo(timezone_name)
         self.on_event_updated = on_event_updated
         self.event_retry_buffer = event_retry_buffer
@@ -425,7 +432,7 @@ class PLCConnectionTracker:
         """
         now_str = self._now_str()
         now_mono = time.monotonic()
-        min_outage_seconds = max(0.0, (self.failure_threshold - 1) * self.collection_interval_seconds * 0.8)
+        min_outage_seconds = self.disconnect_confirm_seconds
 
         with self._lock:
             for net_id, raw_status in poll_statuses.items():
@@ -614,6 +621,7 @@ def run() -> int:
             email_manager=email_manager,
             failure_threshold=cfg["plc"]["disconnect_failure_threshold"],
             collection_interval_seconds=cfg["intervals"]["collection_interval_seconds"],
+            disconnect_confirm_seconds=cfg["plc"].get("disconnect_confirm_seconds"),
             timezone_name=cfg["plc"]["timezone"],
             on_event_updated=sync_worker.sync_plc_events_async,
             event_retry_buffer=plc_event_retry_buf,

@@ -34,6 +34,7 @@
     "enable_reset_meter_values": false,
     "timezone": "Asia/Kolkata",
     "disconnect_failure_threshold": 3,
+    "disconnect_confirm_seconds": 1200,
     "controllers": {
       "ELECTRIC-PANEL-ROOM-CX": {
         "net_id_env": "PLC_NET_ID_ELECTRIC_PANEL_ROOM"

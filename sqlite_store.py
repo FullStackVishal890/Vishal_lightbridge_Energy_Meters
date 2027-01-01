@@ -774,18 +774,6 @@ class SQLiteStore:
             finally:
                 conn.close()
 
-    def get_plc_event_by_id(self, event_id: int) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    f"SELECT {self._PLC_EVENT_COLS} FROM plc_connection_events WHERE id = ?",
-                    (event_id,),
-                ).fetchone()
-                return dict(row) if row else None
-            finally:
-                conn.close()
-
     def update_open_plc_identifier(
         self, event_id: int, plc_identifier: str, plc_name: str
     ) -> Optional[Dict[str, Any]]:

@@ -1,9 +1,4 @@
-import json
 import pyads
-import json
-import os
-
-import os
 from config_loader import ConfigError, load_and_validate_config
 
 controller_port = 851 # use 801 for tc2, use 851 for tc3
