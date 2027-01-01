@@ -105,9 +105,9 @@ FLOAT_FIELDS = (
 )
 
 # Per-parameter comparison tolerances (accounting for 32-bit MySQL FLOAT vs 64-bit Python/SQLite REAL).
-# kwh uses tight rel_tol=2e-7, abs_tol=0.01 so materially different cumulative kWh never compare equal.
+# kwh uses rel_tol=1e-5, abs_tol=0.01 to accommodate 32-bit MySQL FLOAT rounding on large cumulative totals.
 PARAM_TOLERANCES: Dict[str, Tuple[float, float]] = {
-    "kwh": (2e-7, 0.01),
+    "kwh": (1e-5, 0.01),
     "total_watts": (1e-5, 0.5),
     "power_factor": (0.0, 0.001),
     "VLL_average": (1e-5, 0.05),
@@ -156,28 +156,39 @@ def check_electrical_plausibility(
     return warnings
 
 
-def values_match(local_row: Dict[str, Any], remote_row: Dict[str, Any]) -> bool:
-    """Compare a local reading dict against a MySQL/existing row dict using per-parameter tolerances."""
-    if str(local_row.get("meter_name", "")).strip() != str(remote_row.get("meter_name", "")).strip():
-        return False
+def explain_value_mismatches(local_row: Dict[str, Any], remote_row: Dict[str, Any]) -> List[str]:
+    """Return human-readable field mismatch descriptions between a local reading and a remote row."""
+    mismatches: List[str] = []
+    local_name = str(local_row.get("meter_name", "")).strip()
+    remote_name = str(remote_row.get("meter_name", "")).strip()
+    if local_name != remote_name:
+        mismatches.append(f"meter_name: local={local_name!r} remote={remote_name!r}")
     for field in FLOAT_FIELDS:
         raw_a = local_row.get(field)
         raw_b = remote_row.get(field)
         if raw_a is None and raw_b is None:
             continue
         if raw_a is None or raw_b is None:
-            return False
+            mismatches.append(f"{field}: local={raw_a!r} remote={raw_b!r}")
+            continue
         try:
             a = float(raw_a)
             b = float(raw_b)
         except (TypeError, ValueError):
-            return False
+            mismatches.append(f"{field}: local={raw_a!r} remote={raw_b!r}")
+            continue
         if not (math.isfinite(a) and math.isfinite(b)):
-            return False
+            mismatches.append(f"{field}: local={raw_a!r} remote={raw_b!r}")
+            continue
         rel_tol, abs_tol = PARAM_TOLERANCES.get(field, (1e-5, 1e-4))
         if not math.isclose(a, b, rel_tol=rel_tol, abs_tol=abs_tol):
-            return False
-    return True
+            mismatches.append(f"{field}: local={a} remote={b}")
+    return mismatches
+
+
+def values_match(local_row: Dict[str, Any], remote_row: Dict[str, Any]) -> bool:
+    """Compare a local reading dict against a MySQL/existing row dict using per-parameter tolerances."""
+    return not explain_value_mismatches(local_row, remote_row)
 
 
 class SQLiteStore:

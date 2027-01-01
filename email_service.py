@@ -104,11 +104,19 @@ def send_email(
         logger.error("Email POST returned non-2xx status: HTTP %s", resp.status_code)
         return False
 
+    if not resp.content or not resp.content.strip():
+        logger.debug("Email API returned 2xx with empty body; treating as delivered")
+        return True
+
     try:
         data = resp.json()
     except ValueError:
         logger.error("Email API returned non-JSON 2xx response; cannot confirm delivery")
         return False
+
+    if data is None or data is True:
+        logger.debug("Email API returned 2xx with JSON %r; treating as delivered", data)
+        return True
 
     if not isinstance(data, dict):
         logger.error("Email API returned unexpected JSON type %s", type(data).__name__)
@@ -162,14 +170,16 @@ def build_plc_email_content(
     disc_time = str(event.get("disconnected_time") or "")
     rec_time = str(event.get("reconnected_time") or "")
 
-    esc_site = html.escape(str(site_name or "Lightbridge"), quote=True)
+    site_label = str(site_name or "Lightbridge").strip() or "Lightbridge"
+    site_upper = site_label.upper()
+    esc_site = html.escape(site_label, quote=True)
     esc_name = html.escape(plc_name, quote=True)
     esc_id = html.escape(plc_id, quote=True)
     esc_disc = html.escape(disc_time, quote=True)
 
     if kind == "disconnection":
-        subject = f"[ALERT] [{site_name}] PLC Disconnected: {plc_name} ({plc_id})"
-        header_title = "PLC Communication Alert"
+        subject = f"{site_upper} PLC ERROR ALERT - {plc_name} ({plc_id})"
+        header_title = f"{esc_site} - PLC Communication Alert"
         banner_text = f"[{esc_site}] PLC {esc_name} ({esc_id}) has disconnected."
         detail_rows = (
             f"<tr><td><strong>Site</strong></td><td>{esc_site}</td></tr>"
@@ -182,8 +192,8 @@ def build_plc_email_content(
         downtime = format_downtime(disc_time, rec_time)
         esc_rec = html.escape(rec_time, quote=True)
         esc_downtime = html.escape(downtime, quote=True)
-        subject = f"[RESOLVED] [{site_name}] PLC Reconnected: {plc_name} ({plc_id})"
-        header_title = "PLC Communication Restored"
+        subject = f"{site_upper} PLC RECONNECTED - {plc_name} ({plc_id})"
+        header_title = f"{esc_site} - PLC Communication Restored"
         banner_text = f"[{esc_site}] PLC {esc_name} ({esc_id}) has reconnected."
         detail_rows = (
             f"<tr><td><strong>Site</strong></td><td>{esc_site}</td></tr>"
@@ -222,14 +232,16 @@ def build_variable_alert_email_content(
     resolved: bool = False,
 ) -> Tuple[str, str]:
     """Build (subject, html_body) for missing/skipped PLC variable alerts."""
-    esc_site = html.escape(str(site_name or "Lightbridge"), quote=True)
+    site_label = str(site_name or "Lightbridge").strip() or "Lightbridge"
+    site_upper = site_label.upper()
+    esc_site = html.escape(site_label, quote=True)
     esc_name = html.escape(str(plc_name or "Unknown PLC"), quote=True)
     esc_id = html.escape(str(plc_id or "Unknown"), quote=True)
     esc_time = html.escape(str(event_time or ""), quote=True)
 
     if resolved:
-        subject = f"[RESOLVED] [{site_name}] PLC Variables Restored: {plc_name} ({plc_id})"
-        header_title = "PLC Data / Variable Alert Resolved"
+        subject = f"{site_upper} PLC VARIABLES RESTORED - {plc_name} ({plc_id})"
+        header_title = f"{esc_site} - PLC Data / Variable Alert Resolved"
         banner_text = f"[{esc_site}] All variables on PLC {esc_name} ({esc_id}) are reading normally again."
         detail_rows = (
             f"<tr><td><strong>Site</strong></td><td>{esc_site}</td></tr>"
@@ -244,8 +256,8 @@ def build_variable_alert_email_content(
         vars_summary = ", ".join(html.escape(v, quote=True) for v in sample)
         if extra_count:
             vars_summary += f" (+{extra_count} more)"
-        subject = f"[ALERT] [{site_name}] PLC Missing/Skipped Variables: {plc_name} ({plc_id})"
-        header_title = "PLC Data / Variable Read Alert"
+        subject = f"{site_upper} PLC VARIABLE ALERT - {plc_name} ({plc_id})"
+        header_title = f"{esc_site} - PLC Data / Variable Read Alert"
         banner_text = f"[{esc_site}] PLC {esc_name} ({esc_id}) is connected, but {len(missing_vars)} variable(s) failed or were skipped."
         detail_rows = (
             f"<tr><td><strong>Site</strong></td><td>{esc_site}</td></tr>"

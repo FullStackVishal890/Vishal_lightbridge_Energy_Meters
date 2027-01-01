@@ -12,7 +12,7 @@ import mysql.connector
 
 from db_pool import get_mysql_pool
 from logger_setup import ErrorThrottler
-from sqlite_store import FLOAT_FIELDS, SQLiteStore, values_match
+from sqlite_store import FLOAT_FIELDS, SQLiteStore, explain_value_mismatches, values_match
 
 logger = logging.getLogger(__name__)
 
@@ -583,10 +583,12 @@ class SyncWorker:
                 confirmed_ids.append(r["id"])
                 batch_stats["inserted"] += 1
             else:
+                diff_summary = "; ".join(explain_value_mismatches(r, remote))
                 logger.error(
-                    "Post-commit verification mismatch for meter_id=%s dt=%s; quarantining local row id=%s",
+                    "Post-commit verification mismatch for meter_id=%s dt=%s (%s); quarantining local row id=%s",
                     r["meter_id"],
                     r["dt"],
+                    diff_summary,
                     r["id"],
                 )
                 self.sqlite_store.move_to_failed(
