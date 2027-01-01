@@ -89,6 +89,7 @@ class SyncWorker:
         self.tz = ZoneInfo(timezone_name)
         self.throttler = throttler
         self.stop_event = stop_event
+        self._worker_stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._sync_lock = threading.Lock()
         self._plc_events_lock = threading.Lock()
@@ -125,19 +126,33 @@ class SyncWorker:
         max_stale = max(300.0, self.sync_interval_seconds * 2.0 + 120.0)
         return (time.monotonic() - self._last_heartbeat_mono) <= max_stale
 
+    def stop(self) -> None:
+        self._worker_stop.set()
+
+    def _is_stopped(self) -> bool:
+        return self.stop_event.is_set() or self._worker_stop.is_set()
+
     def join(self, timeout: float = 10.0) -> None:
+        self._worker_stop.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
 
     def record_alert(
         self, alert_type: int, message: str, source: str = "app", details: Optional[str] = None
     ) -> bool:
-        """Persist operational alert to SQLite first (3c), then best-effort push to MySQL."""
+        """Persist operational alert to SQLite immediately and trigger non-blocking MySQL sync."""
+        persisted = False
         try:
             self.sqlite_store.record_operational_alert(alert_type, source, message, details=details)
+            persisted = True
         except Exception as exc:
             logger.error("Failed to persist operational alert to SQLite: %s", exc)
-        return self.sync_alerts() > 0
+        threading.Thread(
+            target=self.sync_alerts,
+            name="mysql-alert-sync",
+            daemon=True,
+        ).start()
+        return persisted
 
     def sync_alerts(self) -> int:
         """Sync unsynced local operational_alerts to MySQL alerts_table."""
@@ -377,9 +392,9 @@ class SyncWorker:
                 except Exception as exc:
                     self.throttler.log_error(logger, "sync_unexpected", f"Unexpected startup sync error: {exc}")
 
-        while not self.stop_event.is_set():
+        while not self._is_stopped():
             self._last_heartbeat_mono = time.monotonic()
-            if self.stop_event.wait(timeout=self.sync_interval_seconds):
+            if self.stop_event.wait(timeout=self.sync_interval_seconds) or self._worker_stop.is_set():
                 break
             self._last_heartbeat_mono = time.monotonic()
             try:

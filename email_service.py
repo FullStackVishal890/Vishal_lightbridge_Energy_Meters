@@ -340,7 +340,6 @@ class EmailAlertManager:
             return 0
         sent_count = 0
         due_rows = self.sqlite_store.get_due_emails(limit=20)
-        max_attempts = max(1, int(self.email_cfg.get("max_retries", 3)))
 
         for row in due_rows:
             if self.stop_event.is_set():
@@ -364,12 +363,12 @@ class EmailAlertManager:
                     attempts_next = int(row["attempts"]) + 1
                     backoff = self._compute_backoff_seconds(int(row["attempts"]))
                     next_retry = (datetime.now(self.tz) + timedelta(seconds=backoff)).strftime("%Y-%m-%d %H:%M:%S")
-                    dead_letter = attempts_next >= (max_attempts * 5)
+                    # Keep status='pending' with capped backoff so outages/config fixes always recover
                     self.sqlite_store.mark_email_retry(
                         row["id"],
                         next_retry_at=next_retry,
                         last_error=f"Send failed on attempt {attempts_next}",
-                        dead_letter=dead_letter,
+                        dead_letter=False,
                     )
             except Exception as exc:
                 logger.error("Unexpected error processing outbox_id=%s: %s", row["id"], exc)

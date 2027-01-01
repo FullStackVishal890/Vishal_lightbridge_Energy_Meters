@@ -736,3 +736,61 @@ def test_two_plcs_at_once_independent_alerts(tmp_path):
     assert any("PLC-A" in s and "Reconnected" in s for s in sent)
     assert any("PLC-B" in s and "Disconnected" in s for s in sent)
 
+
+def test_record_alert_is_non_blocking_when_mysql_hangs(tmp_path):
+    store = SQLiteStore(str(tmp_path / "alerts_nonblock.db"))
+    worker = SyncWorker(store, _mysql_cfg(), 1800, 100, "Asia/Kolkata", ErrorThrottler(0), threading.Event())
+
+    def slow_borrow():
+        time.sleep(2.0)
+        raise RuntimeError("MySQL timeout")
+
+    worker._pool = mock.MagicMock()
+    worker._pool.borrow_connection.side_effect = slow_borrow
+
+    t0 = time.monotonic()
+    persisted = worker.record_alert(1, "Test outage alert", source="test")
+    elapsed = time.monotonic() - t0
+    assert persisted is True
+    assert elapsed < 0.5
+    assert len(store.get_unsynced_alerts(10)) == 1
+
+
+def test_mqtt_consume_send_request_and_reconnect_loop_health():
+    mqtt_service._mode = "main"
+    mqtt_service._ask_topic = "lightbridgeElectricMeters-ask"
+    mqtt_service._allow_read_requests = True
+    mqtt_service.consume_send_request()
+
+    mqtt_service.handle_message("lightbridgeElectricMeters-ask", "send-data")
+    assert mqtt_service.consume_send_request() is True
+    assert mqtt_service.consume_send_request() is False
+
+    # A5: Reconnect loop detection (>= 5 connects in 60s)
+    mqtt_service._reconnect_timestamps.clear()
+    mqtt_service._connected = True
+    now = time.monotonic()
+    for _ in range(5):
+        mqtt_service._reconnect_timestamps.append(now)
+    assert mqtt_service.check_health(ErrorThrottler(0)) is False
+    mqtt_service._reconnect_timestamps.clear()
+    mqtt_service._connected = False
+
+
+def test_email_outbox_never_permanently_dead_letters_after_many_failures(tmp_path):
+    store = SQLiteStore(str(tmp_path / "outbox_persist.db"))
+    ev = store.record_plc_disconnect("5.1.1.1.1.1", "PLC-1", disconnected_time="2027-01-01 10:00:00")
+    cfg = {**_email_cfg(), "max_retries": 1}
+    mgr = EmailAlertManager(cfg, store, sender_fn=lambda *a, **kw: False, mode="main")
+    mgr.dispatch_event(ev)
+
+    for _ in range(10):
+        with store._connect() as conn:
+            conn.execute("UPDATE email_outbox SET next_retry_at = '2020-01-01 00:00:00'")
+        assert mgr.process_due_once() == 0
+
+    with store._connect() as conn:
+        status = conn.execute("SELECT status FROM email_outbox").fetchone()[0]
+    assert status == "pending"
+
+

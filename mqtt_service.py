@@ -35,6 +35,7 @@ _client_lock = threading.Lock()
 # Queue stores (topic, message, created_monotonic_ts) so stale snapshots are never sent as live (3a)
 _publish_queue: Deque[Tuple[str, str, float]] = deque(maxlen=_MAX_QUEUE_SIZE)
 _queue_lock = threading.Lock()
+_send_req_lock = threading.Lock()
 _reconnect_timestamps: Deque[float] = deque(maxlen=20)
 
 
@@ -91,7 +92,8 @@ def handle_message(topic: str, payload: str) -> None:
     if topic == _ask_topic:
         if payload == "send-data" and _allow_read_requests:
             logger.info("Received MQTT read-only data request on %s (mode=%s)", topic, _mode, extra={"file_only": True})
-            gvl.sendMqttData = True
+            with _send_req_lock:
+                gvl.sendMqttData = True
         else:
             logger.info(
                 "Ignoring MQTT command on %s in %s mode",
@@ -99,6 +101,15 @@ def handle_message(topic: str, payload: str) -> None:
                 _mode,
                 extra={"file_only": True},
             )
+
+
+def consume_send_request() -> bool:
+    """Atomically check and clear pending MQTT send-data request (A8)."""
+    with _send_req_lock:
+        if gvl.sendMqttData:
+            gvl.sendMqttData = False
+            return True
+        return False
 
 
 def _extract_rc(reason_code: Any) -> int:

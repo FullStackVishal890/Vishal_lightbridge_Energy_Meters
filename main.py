@@ -668,7 +668,7 @@ def run() -> int:
 
                 now_dt = datetime.now(tz)
                 collection_due = now_dt >= next_slot_dt
-                mqtt_requested = bool(gvl.sendMqttData)
+                mqtt_requested = mqtt.consume_send_request()
 
                 if collection_due or mqtt_requested:
                     device_type = gvl.parameter_list[0]
@@ -733,7 +733,6 @@ def run() -> int:
                         mqtt_topic = cfg["mqtt"].get("topic") or device_type["mqtt_topic"]
                         if mqtt.publish(mqtt_topic, json.dumps(payload), snapshot_ts=time.monotonic()):
                             logger.info("Published MQTT snapshot to %s", mqtt_topic, extra={"file_only": True})
-                        gvl.sendMqttData = False
 
                     if collection_due and db_readings:
                         try:
@@ -794,6 +793,7 @@ def run() -> int:
                     last_metrics_check = now_mono
                     if not sync_worker.is_healthy():
                         logger.error("SyncWorker died or hung; restarting worker", extra={"terminal": True})
+                        sync_worker.stop()
                         sync_worker.record_alert(1, "SyncWorker restarted after crash/hang", source="supervisor")
                         sync_worker = _create_sync_worker()
                         email_manager.on_event_updated = sync_worker.sync_plc_events_async
