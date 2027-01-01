@@ -348,6 +348,9 @@ def load_and_validate_config(
     disconnect_failure_threshold = plc_cfg.get("disconnect_failure_threshold", 3)
     if not isinstance(disconnect_failure_threshold, int) or isinstance(disconnect_failure_threshold, bool) or disconnect_failure_threshold < 1:
         errors.append("config.json: plc.disconnect_failure_threshold must be a positive integer")
+    disconnect_confirm_seconds = plc_cfg.get("disconnect_confirm_seconds", 1200)
+    if not isinstance(disconnect_confirm_seconds, (int, float)) or isinstance(disconnect_confirm_seconds, bool) or disconnect_confirm_seconds < 0:
+        errors.append("config.json: plc.disconnect_confirm_seconds must be >= 0")
     tz_name = plc_cfg.get("timezone", "Asia/Kolkata")
     if not isinstance(tz_name, str) or not tz_name.strip():
         errors.append(f"config.json: plc.timezone {tz_name!r} is not a valid IANA timezone")
@@ -428,6 +431,15 @@ def load_and_validate_config(
     elif raw_recipients is not None:
         errors.append("config.json: email.recipients must be a list or comma-separated string")
 
+    raw_test_recipients = email_cfg.get("test_recipients", [])
+    email_test_recipients: list = []
+    if isinstance(raw_test_recipients, str):
+        email_test_recipients = [r.strip() for r in raw_test_recipients.split(",") if r.strip()]
+    elif isinstance(raw_test_recipients, list):
+        email_test_recipients = [str(r).strip() for r in raw_test_recipients if str(r).strip()]
+    elif raw_test_recipients is not None:
+        errors.append("config.json: email.test_recipients must be a list or comma-separated string")
+
     email_timeout = email_cfg.get("timeout_seconds", 15)
     if not isinstance(email_timeout, (int, float)) or isinstance(email_timeout, bool) or email_timeout <= 0:
         errors.append("config.json: email.timeout_seconds must be > 0")
@@ -502,6 +514,7 @@ def load_and_validate_config(
             "enable_reset_meter_values": bool(plc_cfg["enable_reset_meter_values"]),
             "timezone": tz_name,
             "disconnect_failure_threshold": int(disconnect_failure_threshold),
+            "disconnect_confirm_seconds": float(disconnect_confirm_seconds),
             "controllers": controllers_net_ids,
         },
         "logging": {
@@ -516,6 +529,7 @@ def load_and_validate_config(
             "username": email_username,
             "password": email_password,
             "recipients": email_recipients,
+            "test_recipients": email_test_recipients,
             "timeout_seconds": float(email_timeout),
             "max_retries": int(email_max_retries),
             "retry_delay_seconds": float(email_retry_delay),
