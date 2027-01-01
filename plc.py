@@ -186,6 +186,7 @@ def _poll_single_controller(
         "partial_meters": 0,
         "failed_meters": 0,
         "missing_params": 0,
+        "missing_var_names": [],
     }
 
     try:
@@ -261,6 +262,7 @@ def _poll_single_controller(
                 except Exception as exc:
                     all_params_ok = False
                     outcome["missing_params"] += 1
+                    outcome["missing_var_names"].append(f"{meter_id}.{var_name}")
                     if param.get("dbWrite") and col_name:
                         row_data[col_name] = None
                         missing_fields.append(col_name)
@@ -445,6 +447,14 @@ def poll_controllers(
         failed_controllers > 0 or partial_meters_total > 0 or failed_meters_total > 0
     )
     if acquisition_report_out is not None:
+        missing_vars_by_ctrl = {
+            c["controller_net_id"]: {
+                "ctrl_name": results_by_net_id.get(c["controller_net_id"], {}).get("ctrl_name", c.get("controller_name", c["controller_net_id"])),
+                "status": results_by_net_id.get(c["controller_net_id"], {}).get("status", STATUS_NOT_POLLED_TIMEOUT),
+                "missing_vars": list(results_by_net_id.get(c["controller_net_id"], {}).get("missing_var_names", [])),
+            }
+            for c in controllers
+        }
         acquisition_report_out.update(
             {
                 "is_incomplete": is_incomplete,
@@ -453,6 +463,7 @@ def poll_controllers(
                 "failed_meters": failed_meters_total,
                 "missing_params": missing_params_total,
                 "incomplete_controllers": incomplete_controllers,
+                "missing_vars_by_ctrl": missing_vars_by_ctrl,
                 "statuses": {c["controller_net_id"]: results_by_net_id.get(c["controller_net_id"], {}).get("status", STATUS_NOT_POLLED_TIMEOUT) for c in controllers},
             }
         )

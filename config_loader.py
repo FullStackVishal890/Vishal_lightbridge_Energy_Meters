@@ -339,18 +339,30 @@ def load_and_validate_config(
     if not isinstance(plc_ads_batch_size, int) or plc_ads_batch_size <= 0 or plc_ads_batch_size > 500:
         errors.append("config.json: intervals.plc_ads_batch_size must be between 1 and 500")
 
+    plc_health_check_interval = intervals.get("plc_health_check_interval_seconds", 30)
+    if not isinstance(plc_health_check_interval, (int, float)) or isinstance(plc_health_check_interval, bool) or plc_health_check_interval <= 0:
+        errors.append("config.json: intervals.plc_health_check_interval_seconds must be > 0")
+
     # Validate plc section
     plc_cfg = raw_cfg["plc"]
     if not isinstance(plc_cfg.get("controller_port"), int) or plc_cfg["controller_port"] <= 0:
         errors.append("config.json: plc.controller_port must be a positive integer")
     if not isinstance(plc_cfg.get("enable_reset_meter_values"), bool):
         errors.append("config.json: plc.enable_reset_meter_values must be a boolean")
-    disconnect_failure_threshold = plc_cfg.get("disconnect_failure_threshold", 3)
+    disconnect_failure_threshold = plc_cfg.get("disconnect_failure_threshold", 1)
     if not isinstance(disconnect_failure_threshold, int) or isinstance(disconnect_failure_threshold, bool) or disconnect_failure_threshold < 1:
         errors.append("config.json: plc.disconnect_failure_threshold must be a positive integer")
-    disconnect_confirm_seconds = plc_cfg.get("disconnect_confirm_seconds", 1200)
+    disconnect_confirm_seconds = plc_cfg.get("disconnect_confirm_seconds", 0)
     if not isinstance(disconnect_confirm_seconds, (int, float)) or isinstance(disconnect_confirm_seconds, bool) or disconnect_confirm_seconds < 0:
         errors.append("config.json: plc.disconnect_confirm_seconds must be >= 0")
+
+    site_name = (
+        str(env_vals.get("SITE_NAME") or "").strip()
+        or str(plc_cfg.get("site_name") or "").strip()
+        or "Lightbridge"
+    )
+    if site_name in _PLACEHOLDER_VALUES:
+        site_name = "Lightbridge"
     tz_name = plc_cfg.get("timezone", "Asia/Kolkata")
     if not isinstance(tz_name, str) or not tz_name.strip():
         errors.append(f"config.json: plc.timezone {tz_name!r} is not a valid IANA timezone")
@@ -507,9 +519,11 @@ def load_and_validate_config(
             "plc_poll_timeout_seconds": float(intervals["plc_poll_timeout_seconds"]),
             "plc_cycle_timeout_seconds": float(plc_cycle_timeout),
             "plc_ads_batch_size": int(plc_ads_batch_size),
+            "plc_health_check_interval_seconds": float(plc_health_check_interval),
             "mqtt_retry_seconds": float(intervals["mqtt_retry_seconds"]),
         },
         "plc": {
+            "site_name": site_name,
             "controller_port": int(plc_cfg["controller_port"]),
             "enable_reset_meter_values": bool(plc_cfg["enable_reset_meter_values"]),
             "timezone": tz_name,

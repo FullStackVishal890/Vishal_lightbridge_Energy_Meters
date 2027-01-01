@@ -611,6 +611,8 @@ def run() -> int:
             sqlite_store=sqlite_store,
             stop_event=stop_event,
             mode=cfg["mode"],
+            timezone_name=cfg["plc"]["timezone"],
+            site_name=cfg["plc"].get("site_name", "Lightbridge"),
             on_event_updated=sync_worker.sync_plc_events_async,
         )
         email_manager.start()
@@ -644,10 +646,13 @@ def run() -> int:
         poll_timeout = cfg["intervals"]["plc_poll_timeout_seconds"]
         cycle_timeout = cfg["intervals"]["plc_cycle_timeout_seconds"]
         ads_batch_size = cfg["intervals"]["plc_ads_batch_size"]
+        plc_health_interval = cfg["intervals"].get("plc_health_check_interval_seconds", 30.0)
         email_retry_interval = cfg["email"]["retry_interval_seconds"]
         last_email_retry = time.monotonic()
+        last_plc_health_check = time.monotonic()
         last_metrics_check = 0.0
         last_kwh_by_meter: Dict[str, float] = {}
+        var_alert_incidents: Dict[str, str] = {}
 
         next_slot_dt = next_aligned_slot(datetime.now(tz), collection_interval)
         logger.info(
@@ -698,6 +703,34 @@ def run() -> int:
                         acquisition_report_out=acq_report,
                     )
                     plc_tracker.process_poll_results(ctrl_statuses, is_scheduled_cycle=collection_due)
+                    last_plc_health_check = time.monotonic()
+
+                    # Send instant email when a connected PLC has missing or skipped variables
+                    for nid, vinfo in acq_report.get("missing_vars_by_ctrl", {}).items():
+                        c_status = vinfo.get("status")
+                        m_vars = vinfo.get("missing_vars") or []
+                        c_name = vinfo.get("ctrl_name", nid)
+                        if c_status == plc.STATUS_CONNECTED_INCOMPLETE and m_vars:
+                            if nid not in var_alert_incidents:
+                                var_alert_incidents[nid] = str(uuid.uuid4())
+                                email_manager.dispatch_variable_alert(
+                                    plc_id=nid,
+                                    plc_name=c_name,
+                                    missing_vars=m_vars,
+                                    event_time=slot_str,
+                                    resolved=False,
+                                    incident_id=var_alert_incidents[nid],
+                                )
+                        elif c_status == plc.STATUS_CONNECTED and nid in var_alert_incidents:
+                            inc_id = var_alert_incidents.pop(nid)
+                            email_manager.dispatch_variable_alert(
+                                plc_id=nid,
+                                plc_name=c_name,
+                                missing_vars=[],
+                                event_time=slot_str,
+                                resolved=True,
+                                incident_id=inc_id,
+                            )
 
                     if acq_report.get("is_incomplete"):
                         inc_msg = (
@@ -786,6 +819,18 @@ def run() -> int:
                 if (time.monotonic() - last_email_retry) >= email_retry_interval:
                     last_email_retry = time.monotonic()
                     email_manager.retry_pending_events()
+
+                # Fast background PLC connectivity probe (detects disconnect/reconnect within ~30s)
+                if (time.monotonic() - last_plc_health_check) >= plc_health_interval:
+                    last_plc_health_check = time.monotonic()
+                    probe_statuses = plc.check_controllers_status(timeout_seconds=read_timeout)
+                    plc_tracker.process_poll_results(
+                        {
+                            nid: (plc.STATUS_CONNECTED if ok else plc.STATUS_DISCONNECTED)
+                            for nid, ok in probe_statuses.items()
+                        },
+                        is_scheduled_cycle=True,
+                    )
 
                 # 1.6b / 1.6c / 3d: Supervise workers, monitor storage/disk, write heartbeat
                 now_mono = time.monotonic()

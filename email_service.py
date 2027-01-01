@@ -153,22 +153,26 @@ def format_downtime(disconnected_time: str, reconnected_time: str) -> str:
     return " ".join(parts)
 
 
-def build_plc_email_content(event: Dict[str, Any], kind: str) -> Tuple[str, str]:
+def build_plc_email_content(
+    event: Dict[str, Any], kind: str, site_name: str = "Lightbridge"
+) -> Tuple[str, str]:
     """Build (subject, html_body) using the Octopus HTML card layout for PLC connection events."""
     plc_name = str(event.get("plc_name") or "Unknown PLC")
     plc_id = str(event.get("plc_identifier") or "Unknown")
     disc_time = str(event.get("disconnected_time") or "")
     rec_time = str(event.get("reconnected_time") or "")
 
+    esc_site = html.escape(str(site_name or "Lightbridge"), quote=True)
     esc_name = html.escape(plc_name, quote=True)
     esc_id = html.escape(plc_id, quote=True)
     esc_disc = html.escape(disc_time, quote=True)
 
     if kind == "disconnection":
-        subject = f"[ALERT] PLC Disconnected: {plc_name} ({plc_id})"
+        subject = f"[ALERT] [{site_name}] PLC Disconnected: {plc_name} ({plc_id})"
         header_title = "PLC Communication Alert"
-        banner_text = f"PLC {esc_name} ({esc_id}) has disconnected."
+        banner_text = f"[{esc_site}] PLC {esc_name} ({esc_id}) has disconnected."
         detail_rows = (
+            f"<tr><td><strong>Site</strong></td><td>{esc_site}</td></tr>"
             f"<tr><td><strong>PLC Name</strong></td><td>{esc_name}</td></tr>"
             f"<tr><td><strong>IP / Identifier</strong></td><td>{esc_id}</td></tr>"
             "<tr><td><strong>Status</strong></td><td>DISCONNECTED</td></tr>"
@@ -178,10 +182,11 @@ def build_plc_email_content(event: Dict[str, Any], kind: str) -> Tuple[str, str]
         downtime = format_downtime(disc_time, rec_time)
         esc_rec = html.escape(rec_time, quote=True)
         esc_downtime = html.escape(downtime, quote=True)
-        subject = f"[RESOLVED] PLC Reconnected: {plc_name} ({plc_id})"
+        subject = f"[RESOLVED] [{site_name}] PLC Reconnected: {plc_name} ({plc_id})"
         header_title = "PLC Communication Restored"
-        banner_text = f"PLC {esc_name} ({esc_id}) has reconnected."
+        banner_text = f"[{esc_site}] PLC {esc_name} ({esc_id}) has reconnected."
         detail_rows = (
+            f"<tr><td><strong>Site</strong></td><td>{esc_site}</td></tr>"
             f"<tr><td><strong>PLC Name</strong></td><td>{esc_name}</td></tr>"
             f"<tr><td><strong>IP / Identifier</strong></td><td>{esc_id}</td></tr>"
             "<tr><td><strong>Status</strong></td><td>RECONNECTED</td></tr>"
@@ -191,6 +196,65 @@ def build_plc_email_content(event: Dict[str, Any], kind: str) -> Tuple[str, str]
         )
     else:
         raise ValueError(f"Unsupported email kind: {kind!r}")
+
+    body = (
+        "<html><head><meta charset='utf-8'></head><body>"
+        "<table id='octopus-table' border='1' bordercolor='#fff' cellspacing='0' cellpadding='15' style='border-radius:15px'>"
+        f"<tr style='background-color:black;color:#fff' class='tableheader'><th colspan='2'>{header_title}</th></tr>"
+        f"<tr><td colspan='2' style='background-color:orange;color:#fff'><b>{banner_text}</b></td></tr>"
+        f"{detail_rows}"
+        "</table>"
+        "<br/><br/><img id='kidsImg' style='width:300px;height:auto;align:center;' src='https://www.octopus-automation.com/apps/eqi/images/kids.png'/>"
+        "&nbsp; &nbsp; <img id='logoImg' src='https://www.octopus-automation.com/apps/eqi/images/octopus-logo-dark-hoh.png' style='width:150px;height:auto;align:center;'/>"
+        "<h5>'CLEANER ENVIRONMENT FOR FUTURE GENERATIONS'</h5>"
+        "<span class='smallText lighText' style='font-size:.9em;color:grey;'>This is an automated email from the Octopus system. Please do not reply to this email.</span>"
+        "</body></html>"
+    )
+    return subject, body
+
+
+def build_variable_alert_email_content(
+    plc_name: str,
+    plc_id: str,
+    site_name: str,
+    missing_vars: List[str],
+    event_time: str,
+    resolved: bool = False,
+) -> Tuple[str, str]:
+    """Build (subject, html_body) for missing/skipped PLC variable alerts."""
+    esc_site = html.escape(str(site_name or "Lightbridge"), quote=True)
+    esc_name = html.escape(str(plc_name or "Unknown PLC"), quote=True)
+    esc_id = html.escape(str(plc_id or "Unknown"), quote=True)
+    esc_time = html.escape(str(event_time or ""), quote=True)
+
+    if resolved:
+        subject = f"[RESOLVED] [{site_name}] PLC Variables Restored: {plc_name} ({plc_id})"
+        header_title = "PLC Data / Variable Alert Resolved"
+        banner_text = f"[{esc_site}] All variables on PLC {esc_name} ({esc_id}) are reading normally again."
+        detail_rows = (
+            f"<tr><td><strong>Site</strong></td><td>{esc_site}</td></tr>"
+            f"<tr><td><strong>PLC Name</strong></td><td>{esc_name}</td></tr>"
+            f"<tr><td><strong>IP / Identifier</strong></td><td>{esc_id}</td></tr>"
+            "<tr><td><strong>Status</strong></td><td>ALL VARIABLES OK</td></tr>"
+            f"<tr><td><strong>Resolved Time</strong></td><td>{esc_time}</td></tr>"
+        )
+    else:
+        sample = missing_vars[:15]
+        extra_count = max(0, len(missing_vars) - len(sample))
+        vars_summary = ", ".join(html.escape(v, quote=True) for v in sample)
+        if extra_count:
+            vars_summary += f" (+{extra_count} more)"
+        subject = f"[ALERT] [{site_name}] PLC Missing/Skipped Variables: {plc_name} ({plc_id})"
+        header_title = "PLC Data / Variable Read Alert"
+        banner_text = f"[{esc_site}] PLC {esc_name} ({esc_id}) is connected, but {len(missing_vars)} variable(s) failed or were skipped."
+        detail_rows = (
+            f"<tr><td><strong>Site</strong></td><td>{esc_site}</td></tr>"
+            f"<tr><td><strong>PLC Name</strong></td><td>{esc_name}</td></tr>"
+            f"<tr><td><strong>IP / Identifier</strong></td><td>{esc_id}</td></tr>"
+            "<tr><td><strong>Status</strong></td><td>MISSING / SKIPPED DATA</td></tr>"
+            f"<tr><td><strong>Event Time</strong></td><td>{esc_time}</td></tr>"
+            f"<tr><td><strong>Affected Variables</strong></td><td>{vars_summary or 'Unknown'}</td></tr>"
+        )
 
     body = (
         "<html><head><meta charset='utf-8'></head><body>"
@@ -221,6 +285,7 @@ class EmailAlertManager:
         mode: str = "main",
         max_queue_size: int = 100,
         timezone_name: str = "Asia/Kolkata",
+        site_name: str = "Lightbridge",
     ):
         self.email_cfg = dict(email_cfg or {})
         self.sqlite_store = sqlite_store
@@ -229,6 +294,7 @@ class EmailAlertManager:
         self.on_event_updated = on_event_updated
         self.mode = str(mode or "main").strip().lower()
         self.tz = ZoneInfo(timezone_name)
+        self.site_name = str(site_name or "Lightbridge").strip()
         self._wake_queue: queue.Queue = queue.Queue(maxsize=max(1, int(max_queue_size)))
         self._worker_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -263,7 +329,7 @@ class EmailAlertManager:
         added = 0
 
         if not int(event.get("disconnection_email_sent") or 0):
-            subject, body = build_plc_email_content(event, "disconnection")
+            subject, body = build_plc_email_content(event, "disconnection", site_name=self.site_name)
             row_id = self.sqlite_store.enqueue_email(
                 dedup_key=f"{ev_uuid}:disconnection",
                 event_uuid=ev_uuid,
@@ -280,7 +346,7 @@ class EmailAlertManager:
             and int(event.get("disconnection_email_sent") or 0)
             and not int(event.get("reconnection_email_sent") or 0)
         ):
-            subject, body = build_plc_email_content(event, "reconnection")
+            subject, body = build_plc_email_content(event, "reconnection", site_name=self.site_name)
             row_id = self.sqlite_store.enqueue_email(
                 dedup_key=f"{ev_uuid}:reconnection",
                 event_uuid=ev_uuid,
@@ -305,6 +371,43 @@ class EmailAlertManager:
         """Persist notification to SQLite email_outbox and wake the bounded worker."""
         self.start()
         self._enqueue_outbox_for_event(event)
+        self._signal_worker()
+        return True
+
+    def dispatch_variable_alert(
+        self,
+        plc_id: str,
+        plc_name: str,
+        missing_vars: List[str],
+        event_time: str,
+        resolved: bool = False,
+        incident_id: str = "",
+    ) -> bool:
+        """Persist a missing/skipped-variable alert or resolution email to email_outbox and wake worker."""
+        if self.sqlite_store is None:
+            return False
+        recipients_csv = self._effective_recipients()
+        if not recipients_csv:
+            return False
+        self.start()
+        kind = "variable_resolved" if resolved else "variable_alert"
+        dedup_key = f"var:{plc_id}:{incident_id}:{kind}"
+        subject, body = build_variable_alert_email_content(
+            plc_name=plc_name,
+            plc_id=plc_id,
+            site_name=self.site_name,
+            missing_vars=missing_vars,
+            event_time=event_time,
+            resolved=resolved,
+        )
+        self.sqlite_store.enqueue_email(
+            dedup_key=dedup_key,
+            event_uuid=None,
+            kind=kind,
+            subject=subject,
+            html_body=body,
+            recipients=recipients_csv,
+        )
         self._signal_worker()
         return True
 
