@@ -110,6 +110,10 @@ def send_email(
         logger.error("Email API returned non-JSON HTTP %s response; cannot confirm delivery", resp.status_code)
         return False
 
+    if data is None:
+        logger.info("Email API returned HTTP %s with null JSON body; treating as delivered", resp.status_code, extra={"file_only": True})
+        return True
+
     if not isinstance(data, dict):
         logger.error("Email API returned unexpected JSON type %s (HTTP %s); cannot confirm delivery", type(data).__name__, resp.status_code)
         return False

@@ -13,7 +13,12 @@ from typing import Any, Deque, Dict, List, Optional
 import uuid
 from zoneinfo import ZoneInfo
 
-from config_loader import ConfigError, load_and_validate_config
+import config_loader
+from config_loader import (
+    DEFAULT_CONFIG_PATH,
+    DEFAULT_ENV_PATH,
+    ConfigError,
+)
 from email_service import EmailAlertManager, get_missing_email_keys
 from logger_setup import ErrorThrottler, setup_logging
 import plc
@@ -252,6 +257,63 @@ class PLCConnectionTracker:
                 "consecutive_failures": 0,
                 "first_failure_mono": None,
             }
+
+    def reload_controllers(
+        self,
+        controllers: list,
+        failure_threshold: Optional[int] = None,
+        collection_interval_seconds: Optional[float] = None,
+        disconnect_confirm_seconds: Optional[float] = None,
+        timezone_name: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Update tracked controllers/settings while preserving existing alert state.
+
+        Returns a mapping of {old_net_id: new_net_id} for controllers whose Net ID changed.
+        """
+        with self._lock:
+            if failure_threshold is not None:
+                self.failure_threshold = max(1, int(failure_threshold))
+            if collection_interval_seconds is not None:
+                self.collection_interval_seconds = float(collection_interval_seconds)
+            if disconnect_confirm_seconds is not None:
+                self.disconnect_confirm_seconds = max(0.0, float(disconnect_confirm_seconds))
+            elif failure_threshold is not None or collection_interval_seconds is not None:
+                self.disconnect_confirm_seconds = max(
+                    0.0, (self.failure_threshold - 1) * self.collection_interval_seconds * 0.8
+                )
+            if timezone_name is not None:
+                self.tz = ZoneInfo(timezone_name)
+
+            by_name = {state["plc_name"]: state for state in self._states.values()}
+            new_states: Dict[str, Dict[str, Any]] = {}
+            net_id_changes: Dict[str, str] = {}
+
+            for ctrl in controllers:
+                net_id = ctrl["controller_net_id"]
+                plc_name = ctrl.get("controller_name", net_id)
+                if net_id in self._states:
+                    state = self._states[net_id]
+                    state["plc_name"] = plc_name
+                    new_states[net_id] = state
+                elif plc_name in by_name:
+                    state = by_name[plc_name]
+                    old_net_id = state["plc_identifier"]
+                    state["plc_identifier"] = net_id
+                    new_states[net_id] = state
+                    if old_net_id != net_id:
+                        net_id_changes[old_net_id] = net_id
+                else:
+                    new_states[net_id] = {
+                        "plc_identifier": net_id,
+                        "plc_name": plc_name,
+                        "status": "connected",
+                        "last_poll_state": plc.STATUS_CONNECTED,
+                        "consecutive_failures": 0,
+                        "first_failure_mono": None,
+                    }
+
+            self._states = new_states
+            return net_id_changes
 
     def _now_str(self) -> str:
         return datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
@@ -513,6 +575,85 @@ class PLCConnectionTracker:
                         self.email_manager.dispatch_event(event)
 
 
+_PLC_INTERVAL_KEYS = (
+    "collection_interval_seconds",
+    "plc_read_timeout_seconds",
+    "plc_poll_timeout_seconds",
+    "plc_cycle_timeout_seconds",
+    "plc_ads_batch_size",
+    "plc_health_check_interval_seconds",
+)
+
+
+def _plc_settings_snapshot(cfg: Dict[str, Any]) -> tuple:
+    plc_cfg = dict(cfg.get("plc", {}))
+    intervals = cfg.get("intervals", {})
+    plc_intervals = {k: intervals[k] for k in _PLC_INTERVAL_KEYS if k in intervals}
+    return plc_cfg, plc_intervals
+
+
+class PLCConfigWatcher:
+    """Watches .env and config.json for changes and reloads PLC settings safely."""
+
+    def __init__(
+        self,
+        env_path: str = DEFAULT_ENV_PATH,
+        config_path: str = DEFAULT_CONFIG_PATH,
+    ):
+        self.env_path = env_path
+        self.config_path = config_path
+        self._last_sig = self._read_signature()
+
+    def _file_sig(self, path: str) -> Optional[tuple]:
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _read_signature(self) -> tuple:
+        return (self._file_sig(self.env_path), self._file_sig(self.config_path))
+
+    def check_and_reload(self, current_cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Return a newly validated config dict if PLC settings changed, or None.
+
+        On transient I/O errors or validation errors (e.g. half-saved file), logs a clear
+        error and returns None so the caller keeps the last valid settings.
+        """
+        sig = self._read_signature()
+        if sig == self._last_sig:
+            return None
+        if sig[0] is None or sig[1] is None:
+            logger.warning(
+                "Config file temporarily unavailable during reload check; keeping last valid PLC settings",
+                extra={"file_only": True},
+            )
+            return None
+
+        try:
+            new_cfg = config_loader.load_and_validate_config(self.env_path, self.config_path)
+        except ConfigError as exc:
+            self._last_sig = sig
+            logger.error(
+                "Invalid config on reload (keeping last valid PLC settings): %s",
+                exc,
+                extra={"terminal": True},
+            )
+            return None
+        except OSError as exc:
+            logger.warning(
+                "Failed reading config during reload (keeping last valid PLC settings): %s",
+                exc,
+                extra={"file_only": True},
+            )
+            return None
+
+        self._last_sig = sig
+        if _plc_settings_snapshot(new_cfg) == _plc_settings_snapshot(current_cfg):
+            return None
+        return new_cfg
+
+
 def _write_heartbeat(heartbeat_path: str, payload: Dict[str, Any]) -> None:
     try:
         tmp = f"{heartbeat_path}.tmp"
@@ -525,7 +666,7 @@ def _write_heartbeat(heartbeat_path: str, payload: Dict[str, Any]) -> None:
 
 def run() -> int:
     try:
-        cfg = load_and_validate_config()
+        cfg = config_loader.load_and_validate_config()
     except ConfigError as exc:
         print(f"STARTUP CONFIG ERROR: {exc}", file=sys.stderr)
         return 1
@@ -666,6 +807,7 @@ def run() -> int:
         last_metrics_check = 0.0
         last_kwh_by_meter: Dict[str, float] = {}
         var_alert_incidents: Dict[str, str] = {}
+        plc_config_watcher = PLCConfigWatcher()
 
         next_slot_dt = next_aligned_slot(datetime.now(tz), collection_interval)
         logger.info(
@@ -676,6 +818,41 @@ def run() -> int:
 
         while not stop_event.is_set():
             try:
+                reloaded_cfg = plc_config_watcher.check_and_reload(cfg)
+                if reloaded_cfg is not None:
+                    gvl.apply_controller_net_ids(reloaded_cfg["plc"]["controllers"])
+                    gvl.controller_port = reloaded_cfg["plc"]["controller_port"]
+                    cfg["plc"] = reloaded_cfg["plc"]
+                    for k in _PLC_INTERVAL_KEYS:
+                        if k in reloaded_cfg["intervals"]:
+                            cfg["intervals"][k] = reloaded_cfg["intervals"][k]
+                    tz = ZoneInfo(cfg["plc"]["timezone"])
+                    collection_interval = cfg["intervals"]["collection_interval_seconds"]
+                    read_timeout = cfg["intervals"]["plc_read_timeout_seconds"]
+                    poll_timeout = cfg["intervals"]["plc_poll_timeout_seconds"]
+                    cycle_timeout = cfg["intervals"]["plc_cycle_timeout_seconds"]
+                    ads_batch_size = cfg["intervals"]["plc_ads_batch_size"]
+                    plc_health_interval = cfg["intervals"].get("plc_health_check_interval_seconds", 30.0)
+
+                    net_id_changes = plc_tracker.reload_controllers(
+                        controllers=gvl.parameter_list[0]["controllers"],
+                        failure_threshold=cfg["plc"]["disconnect_failure_threshold"],
+                        collection_interval_seconds=collection_interval,
+                        disconnect_confirm_seconds=cfg["plc"].get("disconnect_confirm_seconds"),
+                        timezone_name=cfg["plc"]["timezone"],
+                    )
+                    for old_nid, new_nid in net_id_changes.items():
+                        if old_nid in var_alert_incidents:
+                            var_alert_incidents[new_nid] = var_alert_incidents.pop(old_nid)
+
+                    logger.info(
+                        "Reloaded PLC settings (port=%s, controllers=%s)",
+                        cfg["plc"]["controller_port"],
+                        ", ".join(f"{k}={v}" for k, v in cfg["plc"]["controllers"].items()),
+                        extra={"terminal": True},
+                    )
+                    last_plc_health_check = 0.0
+
                 # Retry any buffered SQLite writes first (independent of acquisition slot)
                 if readings_retry_buf.pending_count() > 0:
                     flushed = readings_retry_buf.flush(sqlite_store)
