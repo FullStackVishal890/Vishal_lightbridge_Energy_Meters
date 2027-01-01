@@ -194,10 +194,12 @@ def _poll_single_controller(
         if hasattr(plc_obj, "set_timeout"):
             plc_obj.set_timeout(int(read_timeout_seconds * 1000))
         plc_obj.open()
+        # Confirm real ADS communication (open() alone does not verify route/reachability).
+        plc_obj.read_by_name("GVL.controller_available", pyads.PLCTYPE_BOOL)
         if throttler:
             throttler.clear(logger, ctrl_key, f"PLC controller {ctrl_name} reconnected")
     except Exception as exc:
-        msg = f"Failed to connect to PLC controller {ctrl_name} (port={port}): {exc}"
+        msg = f"Failed to connect to PLC controller {ctrl_name} ({net_id}, port={port}): {exc}"
         if throttler:
             throttler.log_error(logger, ctrl_key, msg)
         else:
@@ -286,8 +288,16 @@ def _poll_single_controller(
             elif item.get("parameters"):
                 outcome["failed_meters"] += 1
 
-        if ctrl_timed_out and not outcome["db_readings"]:
+        if not outcome["db_readings"] and (ctrl_timed_out or outcome["failed_meters"] > 0):
             outcome["status"] = STATUS_DISCONNECTED
+            msg = (
+                f"PLC controller {ctrl_name} ({net_id}) unreachable/all reads failed "
+                f"(failed_meters={outcome['failed_meters']}, timeout={ctrl_timed_out})"
+            )
+            if throttler:
+                throttler.log_error(logger, ctrl_key, msg)
+            else:
+                logger.error(msg)
         elif outcome["partial_meters"] > 0 or outcome["failed_meters"] > 0 or ctrl_timed_out:
             # Controller responded to ADS, but some meter/parameter data was incomplete/invalid (2.4b)
             outcome["status"] = STATUS_CONNECTED_INCOMPLETE

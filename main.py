@@ -302,7 +302,20 @@ class PLCConnectionTracker:
                             except Exception as exc:
                                 logger.error("DB update failed updating PLC Net ID for %s: %s", plc_name, exc)
                         if not int(open_event.get("disconnection_email_sent") or 0):
+                            logger.info(
+                                "Startup PLC %s (%s) still disconnected; queuing pending disconnection email",
+                                plc_name,
+                                net_id,
+                                extra={"file_only": True},
+                            )
                             self.email_manager.dispatch_event(open_event)
+                        else:
+                            logger.info(
+                                "Startup PLC %s (%s) still disconnected; skipping duplicate alert (already sent)",
+                                plc_name,
+                                net_id,
+                                extra={"file_only": True},
+                            )
                     else:
                         event = self._record_disconnect(state, now_str)
                         logger.warning(

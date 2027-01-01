@@ -104,22 +104,14 @@ def send_email(
         logger.error("Email POST returned non-2xx status: HTTP %s", resp.status_code)
         return False
 
-    if not resp.content or not resp.content.strip():
-        logger.debug("Email API returned 2xx with empty body; treating as delivered")
-        return True
-
     try:
         data = resp.json()
     except ValueError:
-        logger.error("Email API returned non-JSON 2xx response; cannot confirm delivery")
+        logger.error("Email API returned non-JSON HTTP %s response; cannot confirm delivery", resp.status_code)
         return False
 
-    if data is None or data is True:
-        logger.debug("Email API returned 2xx with JSON %r; treating as delivered", data)
-        return True
-
     if not isinstance(data, dict):
-        logger.error("Email API returned unexpected JSON type %s", type(data).__name__)
+        logger.error("Email API returned unexpected JSON type %s (HTTP %s); cannot confirm delivery", type(data).__name__, resp.status_code)
         return False
 
     if "success" in data and not bool(data.get("success")):
@@ -134,6 +126,26 @@ def send_email(
         logger.error("Email API returned statusCode=%s", status_code)
         return False
 
+    explicit_success = (
+        data.get("success") is True
+        or status_val in ("ok", "success", "sent", "queued", "accepted")
+        or (isinstance(status_code, (int, float)) and not isinstance(status_code, bool) and 200 <= status_code < 300)
+    )
+    if not explicit_success:
+        logger.error(
+            "Email API returned HTTP %s without explicit success confirmation (keys=%s)",
+            resp.status_code,
+            sorted(data.keys()),
+        )
+        return False
+
+    logger.info(
+        "Email API confirmed delivery (HTTP %s, status=%r, success=%r)",
+        resp.status_code,
+        data.get("status"),
+        data.get("success"),
+        extra={"file_only": True},
+    )
     return True
 
 
@@ -334,10 +346,11 @@ class EmailAlertManager:
         """Persist due email(s) for an event into SQLite email_outbox with deduplication."""
         if self.sqlite_store is None:
             return 0
+        ev_uuid = str(event.get("event_uuid") or event.get("id") or f"{event.get('plc_identifier')}:{event.get('disconnected_time')}")
         recipients_csv = self._effective_recipients()
         if not recipients_csv:
+            logger.warning("Email alert skipped for %s: no effective recipients configured (mode=%s)", ev_uuid, self.mode)
             return 0
-        ev_uuid = str(event.get("event_uuid") or event.get("id") or f"{event.get('plc_identifier')}:{event.get('disconnected_time')}")
         added = 0
 
         if not int(event.get("disconnection_email_sent") or 0):
@@ -352,6 +365,15 @@ class EmailAlertManager:
             )
             if row_id is not None:
                 added += 1
+                logger.info(
+                    "Email alert queued (disconnection) [outbox_id=%s, plc=%s, recipients=%s]",
+                    row_id,
+                    event.get("plc_name"),
+                    recipients_csv,
+                    extra={"file_only": True},
+                )
+            else:
+                logger.debug("Email alert skipped (disconnection already queued for %s)", ev_uuid)
 
         if (
             event.get("status") == "connected"
@@ -369,6 +391,15 @@ class EmailAlertManager:
             )
             if row_id is not None:
                 added += 1
+                logger.info(
+                    "Email alert queued (reconnection) [outbox_id=%s, plc=%s, recipients=%s]",
+                    row_id,
+                    event.get("plc_name"),
+                    recipients_csv,
+                    extra={"file_only": True},
+                )
+            else:
+                logger.debug("Email alert skipped (reconnection already queued for %s)", ev_uuid)
 
         return added
 
@@ -470,7 +501,13 @@ class EmailAlertManager:
                 if ok:
                     self.sqlite_store.mark_email_sent(row["id"])
                     sent_count += 1
-                    logger.info("Email sent (%s) [outbox_id=%s]", row["kind"], row["id"], extra={"terminal": True})
+                    logger.info(
+                        "Email sent (%s) [outbox_id=%s, recipients=%s]",
+                        row["kind"],
+                        row["id"],
+                        row["recipients"],
+                        extra={"terminal": True},
+                    )
                     # Also update plc_connection_events if linked
                     if row.get("event_uuid"):
                         self._sync_event_email_flag(row["event_uuid"], row["kind"])
@@ -478,6 +515,15 @@ class EmailAlertManager:
                     attempts_next = int(row["attempts"]) + 1
                     backoff = self._compute_backoff_seconds(int(row["attempts"]))
                     next_retry = (datetime.now(self.tz) + timedelta(seconds=backoff)).strftime("%Y-%m-%d %H:%M:%S")
+                    logger.warning(
+                        "Email send failed (%s) [outbox_id=%s, recipients=%s, attempt=%s, next_retry=%s]",
+                        row["kind"],
+                        row["id"],
+                        row["recipients"],
+                        attempts_next,
+                        next_retry,
+                        extra={"file_only": True},
+                    )
                     # Keep status='pending' with capped backoff so outages/config fixes always recover
                     self.sqlite_store.mark_email_retry(
                         row["id"],
